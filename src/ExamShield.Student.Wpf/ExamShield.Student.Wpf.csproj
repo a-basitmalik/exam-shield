@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ApplicationIcon />
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../ExamShield.Contracts/ExamShield.Contracts.csproj" />
+    <ProjectReference Include="../ExamShield.DemoData/ExamShield.DemoData.csproj" />
+  </ItemGroup>
+</Project>

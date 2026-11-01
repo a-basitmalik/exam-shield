@@ -1,0 +1,64 @@
+@page "/invigilator/timeline"
+@page "/invigilator/announcements"
+@page "/invigilator/assistance"
+@page "/invigilator/report"
+@inject NavigationManager Navigation
+@inject IIncidentService IncidentService
+
+<PageTitle>@Title · ExamShield</PageTitle>
+<PageHeader Section="Invigilation / Hall A" Title="@Title" Description="@Description"><Actions>@if (Kind == "report") { <GlassButton OnClick="Export">Export mock CSV</GlassButton><button class="glass-button" type="button" onclick="window.print()">Print view</button> }</Actions></PageHeader>
+
+@switch (Kind)
+{
+    case "timeline":
+        <GlassCard Title="Data Structures — Midterm" Eyebrow="Chronological session events"><div class="filter-row workspace-filter"><input placeholder="Search event text" @bind="Search" @bind:event="oninput" /><select @bind="Source"><option>All sources</option><option>Demo client</option><option>Mock service</option><option>Invigilator</option></select></div><div class="full-timeline">@foreach (var entry in Timeline.Where(t => (string.IsNullOrWhiteSpace(Search) || t.Title.Contains(Search,StringComparison.OrdinalIgnoreCase)) && (Source == "All sources" || t.Source == Source))) { <article><time>@entry.Time</time><span class="timeline-node"></span><div><StatusBadge>@entry.Source</StatusBadge><h3>@entry.Title</h3><p>@entry.Detail</p></div></article> }</div></GlassCard>
+        break;
+    case "announcements":
+        <div class="workspace-split"><GlassCard Title="Compose notice or warning" Eyebrow="Preview before simulated delivery" Class="span-two"><div class="settings-grid"><div class="field-group"><label>Audience</label><select @bind="Audience"><option>Entire Hall A</option><option>Candidate 024</option></select></div><div class="field-group"><label>Message type</label><select @bind="MessageType"><option>Friendly notice</option><option>Attention warning</option></select></div></div><div class="field-group"><label>Exact student text</label><textarea @bind="Message"></textarea></div><div class="inline-actions"><GlassButton OnClick="() => PreviewOpen = true">Preview exact text</GlassButton><GlassButton Variant="primary" OnClick="AskSend">Continue</GlassButton></div></GlassCard><GlassCard Title="Delivery history" Eyebrow="Simulated"><div class="notification-list">@foreach (var item in Sent) { <div><span class="activity-mark"></span><span><strong>@item.Title</strong><small>@item.Body</small></span><time>@item.Time</time></div> }</div></GlassCard></div>
+        break;
+    case "assistance":
+        <div class="assistance-board"><GlassCard Title="Open requests" Eyebrow="Candidate help queue" Class="span-two"><div class="request-list">@foreach (var request in Requests.Where(r => r.State != "Resolved")) { <article class="priority-@request.Priority.ToLowerInvariant()"><div class="profile-orb">@request.Candidate</div><div><StatusBadge Tone="@(request.Priority == "Urgent" ? "attention" : "neutral")">@request.Priority</StatusBadge><h3>Candidate @request.Candidate · @request.Pc</h3><p>@request.Reason</p></div><div><small>@request.Time</small><GlassButton Disabled="@(request.State == "Acknowledged")" OnClick="() => Acknowledge(request)">Acknowledge</GlassButton><GlassButton Variant="primary" OnClick="() => OpenResolve(request)">Resolve</GlassButton></div></article> }</div></GlassCard><GlassCard Title="Queue summary" Eyebrow="Live-looking demo"><div class="assignment-summary vertical"><div><strong>@Requests.Count(r => r.State == "Open")</strong><span>open</span></div><div><strong>@Requests.Count(r => r.State == "Acknowledged")</strong><span>acknowledged</span></div><div><strong>@Requests.Count(r => r.State == "Resolved")</strong><span>resolved</span></div></div></GlassCard></div>
+        break;
+    case "report":
+        <div class="stat-grid"><StatTile Icon="♙" Value="40" Label="Assigned"/><StatTile Icon="✓" Value="39" Label="Attended"/><StatTile Icon="▤" Value="31" Label="Submitted"/><StatTile Icon="!" Value="2" Label="Incidents" Tone="attention"/><StatTile Icon="×" Value="1" Label="Unresolved" Tone="critical"/></div><div class="report-grid"><GlassCard Title="Completion by state" Eyebrow="Current session" Class="span-two"><div class="bar-chart"><div><span>Submitted</span><i style="--value:38"></i><strong>31</strong></div><div><span>In progress</span><i style="--value:8"></i><strong>6</strong></div><div><span>Attention</span><i style="--value:3"></i><strong>2</strong></div><div><span>Absent</span><i style="--value:2"></i><strong>1</strong></div></div></GlassCard><GlassCard Title="Attendance" Eyebrow="Hall A"><div class="donut-chart"><div><strong>98%</strong><span>present</span></div></div></GlassCard><GlassCard Title="Incident summary" Eyebrow="Current local state"><div class="metric-stack"><div><strong>@Incidents.Count</strong><span>total</span></div><div><strong>@Incidents.Count(i => i.Status == "Resolved")</strong><span>resolved</span></div><div><strong>@Incidents.Count(i => i.Status != "Resolved")</strong><span>open</span></div></div></GlassCard><GlassCard Title="Handover notes" Eyebrow="Printable"><p>One device remains offline. Candidate 024’s restricted-action event was reviewed. Follow the open incident queue before closing the session.</p></GlassCard></div>
+        break;
+}
+
+<GlassModal Open="PreviewOpen" Title="Student message preview" Icon="♢" Tone="@(MessageType == "Attention warning" ? "warning" : "neutral")" OnClose="Close"><ChildContent><div class="notice-preview"><StatusBadge Tone="@(MessageType == "Attention warning" ? "attention" : "neutral")">@MessageType</StatusBadge><h3>@Audience</h3><p>@Message</p></div></ChildContent><Actions><GlassButton OnClick="Close">Edit</GlassButton><GlassButton Variant="primary" OnClick="AskSend">Continue</GlassButton></Actions></GlassModal>
+<GlassModal Open="ConfirmSend" Title="Simulate message delivery?" Icon="♢" CloseOnBackdrop="false" OnClose="Close"><ChildContent><p>The message will be added to local history. No network or external client is contacted.</p></ChildContent><Actions><GlassButton OnClick="Close">Cancel</GlassButton><GlassButton Variant="primary" OnClick="Send">Confirm send</GlassButton></Actions></GlassModal>
+<GlassModal Open="ResolveOpen" Title="Resolve assistance request" Icon="✓" OnClose="Close"><ChildContent><div class="field-group"><label>Resolution reason</label><textarea @bind="Resolution"></textarea></div></ChildContent><Actions><GlassButton OnClick="Close">Cancel</GlassButton><GlassButton Variant="primary" OnClick="Resolve">Resolve request</GlassButton></Actions></GlassModal>
+<ToastHost Title="@ToastTitle" Message="@Toast" OnDismiss="() => Toast = null" />
+
+@code {
+    private string Kind => new Uri(Navigation.Uri).AbsolutePath.Split('/',StringSplitOptions.RemoveEmptyEntries).Last();
+    private string Title => Kind switch { "timeline" => "Exam Timeline", "announcements" => "Announcements & Warnings", "assistance" => "Assistance Requests", _ => "Session Report" };
+    private string Description => Kind switch { "timeline" => "Search every simulated start, save, connection, incident and submission event.", "announcements" => "Compose safe hall-wide notices or individual warnings with exact text preview.", "assistance" => "Acknowledge, assign and resolve candidate help requests.", _ => "Summarize attendance, completion, incidents and handover notes." };
+    private List<Incident> Incidents { get; set; } = [];
+    private string Search { get; set; } = string.Empty;
+    private string Source { get; set; } = "All sources";
+    private string Audience { get; set; } = "Entire Hall A";
+    private string MessageType { get; set; } = "Friendly notice";
+    private string Message { get; set; } = "There are 30 minutes remaining. Review your flagged questions before submission.";
+    private bool PreviewOpen { get; set; }
+    private bool ConfirmSend { get; set; }
+    private bool ResolveOpen { get; set; }
+    private Request? SelectedRequest { get; set; }
+    private string Resolution { get; set; } = "Question clarified without affecting exam content.";
+    private string? Toast { get; set; }
+    private string ToastTitle { get; set; } = string.Empty;
+    private List<SentItem> Sent { get; } = [new("Time reminder", "60-minute reminder delivered in the demo.", "10:00"), new("Welcome", "The examination is now open.", "10:01")];
+    private List<Request> Requests { get; } = [new("07","PC-07","Normal","Question wording clarification","10:13","Open"),new("19","PC-19","Urgent","Screen is unresponsive in the demo scenario","10:15","Open"),new("24","PC-24","Normal","Requests an invigilator","10:16","Acknowledged")];
+    private List<TimelineItem> Timeline { get; } = [new("10:17:30","Answer saved","Question 18 was confirmed in local demo state.","Mock service"),new("10:10:14","Restricted action event","Application-switch fixture recorded for Candidate 024.","Demo client"),new("10:06:22","Connection restored","PC-16 returned to the live-looking monitor.","Mock service"),new("10:03:11","Candidate checked in","Identity and assigned seat confirmed.","Invigilator"),new("10:00:00","Examination started","Official demo deadline set to 11:00 PKT.","Mock service")];
+    protected override async Task OnInitializedAsync() => Incidents = (await IncidentService.GetAsync(DemoIds.Session)).ToList();
+    private void AskSend() { PreviewOpen = false; ConfirmSend = true; }
+    private void Send() { ConfirmSend = false; Sent.Insert(0,new SentItem(MessageType,Message,DateTime.Now.ToString("HH:mm"))); Show("Message recorded", $"Simulated delivery to {Audience} was added to history."); }
+    private void Acknowledge(Request request) { request.State = "Acknowledged"; Show("Request acknowledged", $"Candidate {request.Candidate} can see the local acknowledgement state."); }
+    private void OpenResolve(Request request) { SelectedRequest = request; ResolveOpen = true; }
+    private void Resolve() { if (SelectedRequest is null || string.IsNullOrWhiteSpace(Resolution)) return; SelectedRequest.State = "Resolved"; ResolveOpen = false; Show("Request resolved", Resolution); }
+    private void Export() => Show("CSV prepared", "The report export contains deterministic demo data only.");
+    private void Close() { PreviewOpen = false; ConfirmSend = false; ResolveOpen = false; }
+    private void Show(string title, string message) { ToastTitle = title; Toast = message; }
+    private sealed record TimelineItem(string Time,string Title,string Detail,string Source);
+    private sealed record SentItem(string Title,string Body,string Time);
+    private sealed class Request(string candidate,string pc,string priority,string reason,string time,string state) { public string Candidate { get; }=candidate; public string Pc { get; }=pc; public string Priority { get; }=priority; public string Reason { get; }=reason; public string Time { get; }=time; public string State { get; set; }=state; }
+}

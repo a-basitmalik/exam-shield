@@ -1,0 +1,15 @@
+@page "/style-showcase"
+
+<PageTitle>Liquid Obsidian showcase · ExamShield</PageTitle>
+<div class="showcase-shell">
+    <header class="showcase-header"><div><ShieldMark /><span><strong>Liquid Obsidian</strong><small>Reference-matched Phase 1 design system</small></span></div><a class="glass-button" href="/login">Return to sign in</a></header>
+    <PageHeader Section="Design System" Title="Graphite glass, pearl light" Description="A compact review surface for color, material, controls, warnings, density, focus and motion." />
+    <div class="showcase-grid">
+        <GlassCard Title="Core palette" Eyebrow="Exact user reference"><div class="swatches"><div style="--swatch:#0B0D10"><i></i><strong>Background</strong><small>#0B0D10</small></div><div style="--swatch:#171A1E"><i></i><strong>Surface</strong><small>#171A1E</small></div><div style="--swatch:#30343A"><i></i><strong>Glass</strong><small>#30343A</small></div><div style="--swatch:#A6A8AA"><i></i><strong>Muted text</strong><small>#A6A8AA</small></div><div style="--swatch:#F0EFEC"><i></i><strong>Primary text</strong><small>#F0EFEC</small></div></div></GlassCard>
+        <GlassCard Title="Buttons" Eyebrow="Raised, then recessed"><div class="showcase-buttons"><GlassButton Variant="primary">Primary action</GlassButton><GlassButton>Secondary action</GlassButton><GlassButton Variant="danger">Critical action</GlassButton><GlassButton Disabled="true">Disabled</GlassButton></div></GlassCard>
+        <GlassCard Title="Statuses" Eyebrow="Hue plus text"><div class="showcase-buttons"><StatusBadge Tone="ready">Ready</StatusBadge><StatusBadge Tone="attention">Attention</StatusBadge><StatusBadge Tone="critical">Critical</StatusBadge><StatusBadge>Configuration only</StatusBadge></div></GlassCard>
+        <GlassCard Title="Recessed controls" Eyebrow="Focus visible"><div class="field-group"><label>Search</label><div class="input-shell"><span>⌕</span><input placeholder="Type to see focus treatment" /></div></div><div class="field-group"><label>Selection</label><select><option>Neutral glass option</option></select></div></GlassCard>
+        <GlassCard Title="Warning pattern" Eyebrow="Restrained crimson"><div class="modal-emblem tone-critical"><AppIcon Name="warning" /></div><div class="showcase-warning"><h3>Action not allowed</h3><p>Clear explanation, stable layout and a deliberate acknowledgement.</p><GlassButton Variant="primary">OK</GlassButton></div></GlassCard>
+        <GlassCard Title="Density sample" Eyebrow="Readable at scale"><div class="device-grid showcase-devices">@for (var i = 1; i <= 8; i++) { <div class="device-tile status-@(i == 6 ? "attention" : i == 8 ? "critical" : "ready")"><span class="device-screen"></span><span><strong>PC-@i.ToString("00")</strong><small>@(i == 6 ? "Attention" : i == 8 ? "Offline" : "Ready")</small></span></div> }</div></GlassCard>
+    </div>
+</div>

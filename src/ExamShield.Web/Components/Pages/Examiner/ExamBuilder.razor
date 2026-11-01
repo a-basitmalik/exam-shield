@@ -1,0 +1,82 @@
+@page "/examiner/builder"
+@inject IQuestionBankService Bank
+@inject IExamService Exams
+@inject IClock Clock
+@inject NavigationManager Navigation
+
+<PageTitle>Exam builder · ExamShield</PageTitle>
+<PageHeader Section="Examiner / Examinations" Title="Build an Examination" Description="Complete all six connected steps. Draft state is preserved while this page remains open."><Actions><GlassButton OnClick="SaveDraft">Save draft</GlassButton></Actions></PageHeader>
+
+<div class="builder-stepper" aria-label="Exam builder progress">
+    @for (var index = 0; index < Steps.Length; index++) { var stepIndex = index; <button type="button" class="@(Step == index ? "current" : index < Step ? "complete" : null)" @onclick="() => GoTo(stepIndex)"><span>@(index < Step ? "✓" : (index + 1).ToString())</span><strong>@Steps[index]</strong></button> }
+</div>
+<div class="builder-layout">
+    <GlassCard Eyebrow="@($"Step {Step + 1} of 6")" Title="@Steps[Step]" Class="builder-main">
+        @switch (Step)
+        {
+            case 0:
+                <div class="settings-grid"><div class="field-group"><label>Exam title</label><input @bind="Draft.Title" /></div><div class="field-group"><label>Code</label><input @bind="Draft.Code" /></div><div class="field-group"><label>Subject</label><input @bind="Draft.Subject" /></div><div class="field-group"><label>Total marks target</label><input type="number" min="1" @bind="Draft.TotalMarks" /></div></div><div class="field-group"><label>Candidate instructions</label><textarea @bind="Draft.Instructions"></textarea></div>
+                break;
+            case 1:
+                <div class="question-pick-list">@foreach (var question in Questions) { var selected = Draft.QuestionIds.Contains(question.Id); <button type="button" class="@(selected ? "selected" : null)" @onclick="() => ToggleQuestion(question)"><span class="selection-check">@(selected ? "✓" : "+")</span><span><strong>@question.Stem</strong><small>@question.Type · @question.Topic</small></span><b>@question.Marks marks</b></button> }</div>
+                break;
+            case 2:
+                <div class="settings-grid"><div class="field-group"><label>Duration (minutes)</label><input type="number" min="1" @bind="Draft.DurationMinutes" /></div><div class="field-group"><label>Attempt limit</label><select><option>One attempt</option></select></div></div><label class="switch-row"><span><strong>Question navigation</strong><small>Allow previous and next navigation.</small></span><input type="checkbox" @bind="Draft.AllowNavigation" /><i></i></label><label class="switch-row"><span><strong>Flag for review</strong><small>Allow candidates to mark questions.</small></span><input type="checkbox" @bind="Draft.AllowFlagging" /><i></i></label><div class="policy-banner"><span>!</span><p>Security policy choices configure future intent only. The Phase 1 frontend does not enforce Windows restrictions.</p></div>
+                break;
+            case 3:
+                <div class="assignment-summary"><div><strong>@Draft.CandidateCount</strong><span>candidates selected</span></div><div><strong>40</strong><span>Hall A capacity</span></div><div><strong>@(40 - Draft.CandidateCount)</strong><span>seats available</span></div></div><div class="range-row"><label for="candidate-count">Demo roster size</label><input id="candidate-count" type="range" min="1" max="40" @bind="Draft.CandidateCount" /><output>@Draft.CandidateCount</output></div>@if (Draft.CandidateCount > 36) { <div class="policy-banner"><span>!</span><p>Only 36 devices are currently ready. Additional candidates need reassignment or remediation.</p></div> }
+                break;
+            case 4:
+                <div class="settings-grid"><div class="field-group"><label>Start date · YYYY-MM-DD</label><input type="text" inputmode="numeric" @bind="Draft.StartDate" /></div><div class="field-group"><label>Start time · PKT · HH:MM</label><input type="text" inputmode="numeric" @bind="Draft.StartTime" /></div><div class="field-group"><label>Hall</label><select @bind="Draft.Hall"><option>Hall A</option><option>Hall B</option><option>Hall C</option></select></div><div class="field-group"><label>Time zone</label><input value="Asia/Karachi · UTC+05:00" readonly /></div></div>@if (Draft.Hall == "Hall B") { <div class="form-error">Hall B has a mock maintenance conflict at this time. Choose Hall A or reschedule.</div> }
+                break;
+            case 5:
+                <div class="review-sections"><section><span>Basics</span><strong>@Draft.Title</strong><small>@Draft.Code · @Draft.Subject</small></section><section><span>Questions</span><strong>@Draft.QuestionIds.Count selected · @SelectedMarks marks</strong><small>Target @Draft.TotalMarks marks</small></section><section><span>Rules</span><strong>@Draft.DurationMinutes minutes</strong><small>Navigation @(Draft.AllowNavigation ? "enabled" : "disabled") · Flagging @(Draft.AllowFlagging ? "enabled" : "disabled")</small></section><section><span>Assignment</span><strong>@Draft.CandidateCount candidates</strong><small>@Draft.Hall</small></section><section><span>Schedule</span><strong>@Draft.StartDate · @Draft.StartTime</strong><small>Asia/Karachi (PKT)</small></section></div><label class="acknowledge-row"><input type="checkbox" @bind="Draft.Acknowledged" /><span>I have reviewed the examination and understand publication changes only the local Phase 1 demo state.</span></label>
+                break;
+        }
+        @if (!string.IsNullOrWhiteSpace(Error)) { <div class="form-error">@Error</div> }
+        <footer class="builder-actions"><GlassButton Disabled="@(Step == 0)" OnClick="Previous">← Previous</GlassButton>@if (Step < 5) { <GlassButton Variant="primary" OnClick="Next">Continue →</GlassButton> } else { <GlassButton Variant="primary" Disabled="@(!Draft.Acknowledged)" Busy="Publishing" OnClick="Publish">Publish to demo</GlassButton> }</footer>
+    </GlassCard>
+    <aside>
+        <GlassCard Title="Exam summary" Eyebrow="Updates live">
+            <div class="summary-metrics"><div><strong>@Draft.QuestionIds.Count</strong><span>questions</span></div><div><strong>@SelectedMarks</strong><span>selected marks</span></div><div><strong>@Draft.DurationMinutes</strong><span>minutes</span></div><div><strong>@Draft.CandidateCount</strong><span>candidates</span></div></div>
+            <div class="time-budget"><span>Recommended pace</span><strong>@Pace</strong><small>minutes per selected question</small></div>
+            <StatusBadge Tone="@(IsValidThroughStep ? "ready" : "attention")">@(IsValidThroughStep ? "Current step complete" : "Needs review")</StatusBadge>
+        </GlassCard>
+    </aside>
+</div>
+<ToastHost Title="Draft saved" Message="@Toast" OnDismiss="() => Toast = null" />
+
+@code {
+    private static readonly string[] Steps = ["Basics", "Questions", "Exam Rules", "Candidate Assignment", "Schedule", "Review & Publish"];
+    private int Step { get; set; }
+    private DraftModel Draft { get; } = new();
+    private List<Question> Questions { get; set; } = [];
+    private string? Error { get; set; }
+    private string? Toast { get; set; }
+    private bool Publishing { get; set; }
+    private int SelectedMarks => Questions.Where(q => Draft.QuestionIds.Contains(q.Id)).Sum(q => q.Marks);
+    private string Pace => Draft.QuestionIds.Count == 0 ? "—" : ((decimal)Draft.DurationMinutes / Draft.QuestionIds.Count).ToString("0.0");
+    private bool IsValidThroughStep => Step switch { 0 => !string.IsNullOrWhiteSpace(Draft.Title) && Draft.DurationMinutes > 0, 1 => Draft.QuestionIds.Count > 0, 2 => Draft.DurationMinutes > 0, 3 => Draft.CandidateCount is > 0 and <= 40, 4 => Draft.Hall != "Hall B", 5 => Draft.Acknowledged, _ => false };
+    protected override async Task OnInitializedAsync() => Questions = (await Bank.SearchAsync()).ToList();
+    private void ToggleQuestion(Question question) { if (!Draft.QuestionIds.Add(question.Id)) Draft.QuestionIds.Remove(question.Id); Draft.TotalMarks = Math.Max(Draft.TotalMarks, SelectedMarks); }
+    private void Previous() { Error = null; if (Step > 0) Step--; }
+    private void Next() { if (!Validate()) return; Step++; Error = null; }
+    private void GoTo(int step) { if (step <= Step) { Step = step; Error = null; } }
+    private bool Validate()
+    {
+        Error = Step switch { 0 when string.IsNullOrWhiteSpace(Draft.Title) => "Enter an exam title.", 0 when Draft.DurationMinutes <= 0 => "Duration must be greater than zero.", 1 when Draft.QuestionIds.Count == 0 => "Select at least one question.", 3 when Draft.CandidateCount <= 0 => "Assign at least one candidate.", 4 when Draft.Hall == "Hall B" => "Resolve the Hall B conflict before continuing.", _ => null };
+        return Error is null;
+    }
+    private void SaveDraft() => Toast = $"{Draft.Title} remains available in this browser circuit.";
+    private async Task Publish()
+    {
+        if (!Draft.Acknowledged) return; Publishing = true;
+        var start = new DateTimeOffset(DateOnly.Parse(Draft.StartDate).ToDateTime(TimeOnly.Parse(Draft.StartTime)), TimeSpan.FromHours(5));
+        await Exams.SaveAsync(new Exam(Guid.NewGuid(), Draft.Code, Draft.Title, Draft.Subject, ExamStatus.Scheduled, start, TimeSpan.FromMinutes(Draft.DurationMinutes), SelectedMarks, DemoIds.Examiner, DemoIds.HallA, Draft.Instructions));
+        Publishing = false; Navigation.NavigateTo("/examiner/schedule?published=1");
+    }
+    private sealed class DraftModel
+    {
+        public string Title { get; set; } = "Data Structures — Practical"; public string Code { get; set; } = "DS-PR-26"; public string Subject { get; set; } = "Computer Science"; public int TotalMarks { get; set; } = 20; public string Instructions { get; set; } = "Answer every question. Review flagged responses before submission."; public HashSet<Guid> QuestionIds { get; } = []; public int DurationMinutes { get; set; } = 45; public bool AllowNavigation { get; set; } = true; public bool AllowFlagging { get; set; } = true; public int CandidateCount { get; set; } = 32; public string StartDate { get; set; } = "2026-11-03"; public string StartTime { get; set; } = "10:00"; public string Hall { get; set; } = "Hall A"; public bool Acknowledged { get; set; }
+    }
+}

@@ -1,0 +1,34 @@
+[
+  {
+    "Key": "correct-user-session",
+    "Passed": false,
+    "Detail": "Replace only after witnessing the exact exam-account local session.",
+    "ObservedAtUtc": "2026-11-01T00:00:00Z",
+    "SessionId": null,
+    "EvidenceReference": "witness:pending"
+  },
+  {
+    "Key": "exam-account",
+    "Passed": false,
+    "Detail": "Confirm standard account SID and non-administrator token.",
+    "ObservedAtUtc": "2026-11-01T00:00:00Z",
+    "SessionId": null,
+    "EvidenceReference": "windows:pending"
+  },
+  {
+    "Key": "shell-launcher",
+    "Passed": false,
+    "Detail": "Confirm configured shell, active shell and observed restart behavior separately.",
+    "ObservedAtUtc": "2026-11-01T00:00:00Z",
+    "SessionId": null,
+    "EvidenceReference": "windows:pending"
+  },
+  {
+    "Key": "recovery",
+    "Passed": false,
+    "Detail": "Witness rescue login, rollback and restored administrator desktop.",
+    "ObservedAtUtc": "2026-11-01T00:00:00Z",
+    "SessionId": null,
+    "EvidenceReference": "witness:pending"
+  }
+]

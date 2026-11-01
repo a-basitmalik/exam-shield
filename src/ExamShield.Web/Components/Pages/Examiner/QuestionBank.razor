@@ -1,0 +1,38 @@
+@page "/examiner/questions"
+@inject IQuestionBankService Bank
+
+<PageTitle>Question bank · ExamShield</PageTitle>
+<PageHeader Section="Examiner / Authoring" Title="Question Bank" Description="Search reusable questions, inspect answer keys and duplicate items into the local demo store."><Actions><a class="glass-button button-primary" href="/examiner/question-editor">New question</a></Actions></PageHeader>
+<div class="workspace-split question-layout">
+    <GlassCard Title="Collections" Eyebrow="Subjects and topics">
+        <button class="collection-item active"><span>▤</span><span><strong>All questions</strong><small>@All.Count items</small></span></button>
+        @foreach (var group in All.GroupBy(q => q.Topic)) { <button class="collection-item" @onclick="() => Search = group.Key"><span>◇</span><span><strong>@group.Key</strong><small>@group.Count() items</small></span></button> }
+    </GlassCard>
+    <GlassCard Title="Question library" Eyebrow="@($"{Filtered.Count()} matching items")" Class="span-two">
+        <div class="filter-row workspace-filter"><input placeholder="Search question text or topic" aria-label="Search question bank" @bind="Search" @bind:event="oninput" /><select @bind="TypeFilter"><option>All types</option>@foreach (var value in Enum.GetNames<QuestionType>()) { <option>@value</option> }</select><select @bind="Difficulty"><option>All difficulties</option><option>Foundation</option><option>Intermediate</option><option>Advanced</option></select></div>
+        <div class="question-list">
+            @foreach (var question in Filtered)
+            {
+                <article class="question-row"><div class="question-type">@TypeIcon(question.Type)</div><div><div class="question-meta"><StatusBadge>@question.Type</StatusBadge><span>@question.Difficulty</span><span>@question.Topic</span></div><h3>@question.Stem</h3><p>@question.Marks marks · @(question.Options.Count > 0 ? $"{question.Options.Count} options" : "Written response")</p></div><div class="question-actions"><GlassButton Variant="ghost" OnClick="() => Inspect(question)">Preview</GlassButton><GlassButton OnClick="() => Duplicate(question)">Duplicate</GlassButton></div></article>
+            }
+            @if (!Filtered.Any()) { <div class="empty-state"><span class="stat-icon"><AppIcon Name="search" /></span><h3>No questions found</h3><p>Clear a filter or use a broader topic search.</p></div> }
+        </div>
+    </GlassCard>
+</div>
+<GlassModal Open="PreviewOpen" Title="Question preview" Icon="▤" OnClose="() => PreviewOpen = false"><ChildContent>@if (Selected is not null) { <div class="question-preview"><p>@Selected.Stem</p>@foreach (var option in Selected.Options) { <div class="preview-option @(option.IsCorrect ? "correct" : null)"><span>@(option.IsCorrect ? "✓" : "○")</span>@option.Text</div> }</div> }</ChildContent><Actions><GlassButton Variant="primary" OnClick="() => PreviewOpen = false">Close</GlassButton></Actions></GlassModal>
+<ToastHost Title="Question duplicated" Message="@Toast" OnDismiss="() => Toast = null" />
+
+@code {
+    private List<Question> All { get; set; } = [];
+    private string Search { get; set; } = string.Empty;
+    private string TypeFilter { get; set; } = "All types";
+    private string Difficulty { get; set; } = "All difficulties";
+    private Question? Selected { get; set; }
+    private bool PreviewOpen { get; set; }
+    private string? Toast { get; set; }
+    private IEnumerable<Question> Filtered => All.Where(q => (string.IsNullOrWhiteSpace(Search) || q.Stem.Contains(Search, StringComparison.OrdinalIgnoreCase) || q.Topic.Contains(Search, StringComparison.OrdinalIgnoreCase)) && (TypeFilter == "All types" || q.Type.ToString() == TypeFilter) && (Difficulty == "All difficulties" || q.Difficulty == Difficulty));
+    protected override async Task OnInitializedAsync() => All = (await Bank.SearchAsync()).ToList();
+    private void Inspect(Question question) { Selected = question; PreviewOpen = true; }
+    private async Task Duplicate(Question question) { var copy = await Bank.DuplicateAsync(question.Id); All = (await Bank.SearchAsync()).ToList(); Toast = $"“{copy.Stem}” is now available in the local bank."; }
+    private static string TypeIcon(QuestionType type) => type switch { QuestionType.SingleChoice => "◉", QuestionType.MultipleChoice => "☷", QuestionType.TrueFalse => "✓", QuestionType.ShortAnswer => "—", _ => "¶" };
+}

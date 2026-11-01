@@ -1,0 +1,17 @@
+@if (!string.IsNullOrWhiteSpace(Message))
+{
+    <div class="glass-toast tone-@Tone" role="status" aria-live="polite">
+        <span class="toast-icon" aria-hidden="true"><AppIcon Name="@Icon" /></span>
+        <div><strong>@Title</strong><span>@Message</span></div>
+        <button type="button" class="icon-button" aria-label="Dismiss notification" @onclick="Dismiss">×</button>
+    </div>
+}
+
+@code {
+    [Parameter] public string? Title { get; set; }
+    [Parameter] public string? Message { get; set; }
+    [Parameter] public string Tone { get; set; } = "neutral";
+    [Parameter] public string Icon { get; set; } = "✓";
+    [Parameter] public EventCallback OnDismiss { get; set; }
+    private Task Dismiss() => OnDismiss.InvokeAsync();
+}

@@ -1,0 +1,197 @@
+@page "/admin/halls"
+@page "/admin/exams"
+@page "/admin/users"
+@page "/admin/policies"
+@page "/admin/monitor"
+@page "/admin/reports"
+@page "/admin/notices"
+@page "/admin/settings"
+@inject NavigationManager Navigation
+@inject IHallService HallService
+@inject IExamService ExamService
+@inject IUserService UserService
+@inject IDeviceService DeviceService
+@inject IIncidentService IncidentService
+@inject INotificationService NotificationService
+@inject IReportingService ReportingService
+@inject IDemoScenarioService Scenarios
+@inject IClock Clock
+
+<PageTitle>@Title · ExamShield</PageTitle>
+<PageHeader Section="@($"Administration / {Title}")" Title="@Title" Description="@Description">
+    <Actions>
+        @if (Kind == "halls") { <GlassButton Variant="primary" OnClick="AddHall">Add demo hall</GlassButton> }
+        @if (Kind == "users") { <GlassButton Variant="primary" OnClick="AddUser">Create demo user</GlassButton> }
+        @if (Kind == "reports" && !string.IsNullOrWhiteSpace(CsvUrl)) { <a class="glass-button button-primary" href="@CsvUrl" download="examshield-demo-report.csv">Download mock CSV</a> }
+        @if (Kind == "settings") { <GlassButton Variant="danger" OnClick="AskReset">Reset demo data</GlassButton> }
+    </Actions>
+</PageHeader>
+
+@switch (Kind)
+{
+    case "halls":
+        <div class="hall-grid">
+            @foreach (var hall in Halls)
+            {
+                var count = Devices.Count(device => device.HallId == hall.Id);
+                <GlassCard Eyebrow="@hall.Building" Title="@hall.Name">
+                    <div class="hall-capacity"><strong>@count</strong><span>of @hall.Capacity seats assigned</span></div>
+                    <progress value="@count" max="@hall.Capacity"></progress>
+                    <div class="seat-map" aria-label="@hall.Name seat map">
+                        @for (var seat = 1; seat <= Math.Min(hall.Capacity, 40); seat++) { <span class="@(seat <= count ? "occupied" : null)">@seat</span> }
+                    </div>
+                    <div class="inline-actions"><GlassButton OnClick="() => EditHall(hall)">Edit capacity</GlassButton><GlassButton Disabled="@(count > 0)" Variant="ghost">Archive</GlassButton></div>
+                </GlassCard>
+            }
+        </div>
+        break;
+    case "exams":
+        <GlassCard Title="Examinations" Eyebrow="Draft, scheduled and completed">
+            <div class="filter-row workspace-filter"><input aria-label="Search examinations" placeholder="Search title or code" @bind="Search" @bind:event="oninput" /><select @bind="StatusFilter"><option>All states</option>@foreach (var status in Enum.GetNames<ExamStatus>()) { <option>@status</option> }</select></div>
+            <div class="table-wrap"><table class="glass-table"><thead><tr><th>Examination</th><th>Starts</th><th>Hall</th><th>Duration</th><th>Status</th><th></th></tr></thead><tbody>
+            @foreach (var exam in FilteredExams) { <tr><td><strong>@exam.Title</strong><small>@exam.Code · @exam.Subject</small></td><td>@exam.StartsAt.ToString("dd MMM · HH:mm")</td><td>@HallName(exam.HallId)</td><td>@exam.Duration.TotalMinutes.ToString("0") min</td><td><StatusBadge Tone="@(exam.Status == ExamStatus.Running ? "attention" : "neutral")">@exam.Status</StatusBadge></td><td><GlassButton Variant="ghost" OnClick="() => InspectExam(exam)">Inspect →</GlassButton></td></tr> }
+            </tbody></table></div>
+        </GlassCard>
+        break;
+    case "users":
+        <div class="workspace-split">
+            <GlassCard Title="Users & roles" Eyebrow="Local demo identities" Class="span-two">
+                <div class="filter-row workspace-filter"><input aria-label="Search users" placeholder="Search name or email" @bind="Search" @bind:event="oninput" /><select @bind="RoleFilter"><option>All roles</option>@foreach (var role in Enum.GetNames<Role>()) { <option>@role</option> }</select></div>
+                <div class="table-wrap"><table class="glass-table"><thead><tr><th>User</th><th>Role</th><th>State</th><th>Access</th><th></th></tr></thead><tbody>
+                @foreach (var user in FilteredUsers.Take(14)) { <tr><td><strong>@user.DisplayName</strong><small>@user.Email</small></td><td>@user.Role</td><td><StatusBadge Tone="@(user.IsActive ? "ready" : "critical")">@(user.IsActive ? "Active" : "Inactive")</StatusBadge></td><td>@AccessSummary(user.Role)</td><td><GlassButton Variant="ghost" OnClick="() => ToggleUser(user)">@(user.IsActive ? "Deactivate" : "Activate")</GlassButton></td></tr> }
+                </tbody></table></div>
+            </GlassCard>
+            <GlassCard Title="Access matrix" Eyebrow="Phase 1 UI permissions">
+                <div class="access-list"><div><strong>Super Admin</strong><span>Operations, users, policy configuration</span></div><div><strong>Examiner</strong><span>Authoring, assignments, marking</span></div><div><strong>Invigilator</strong><span>Hall monitoring and incident response</span></div></div>
+            </GlassCard>
+        </div>
+        break;
+    case "policies":
+        <div class="workspace-split">
+            <GlassCard Title="Standard Exam Mode" Eyebrow="Configuration only · not enforced" Class="span-two">
+                <div class="policy-banner"><span>!</span><p>These settings model a future Windows agent policy. Phase 1 does not block apps, shortcuts, clipboard, displays or network traffic.</p></div>
+                @foreach (var option in PolicyOptions)
+                {
+                    <label class="switch-row"><span><strong>@option.Title</strong><small>@option.Copy</small></span><input type="checkbox" @bind="option.Enabled" /><i aria-hidden="true"></i></label>
+                }
+                <div class="field-group"><label>Network access</label><select @bind="NetworkPolicy"><option>Exam services only</option><option>Institution network</option><option>No policy configured</option></select></div>
+                <GlassButton Variant="primary" OnClick="SavePolicy">Save mock configuration</GlassButton>
+            </GlassCard>
+            <GlassCard Title="Read-only summary" Eyebrow="Candidate-facing meaning">
+                <div class="summary-list">@foreach (var option in PolicyOptions) { <div><span>@(option.Enabled ? "✓" : "—")</span><strong>@option.Title</strong><small>@(option.Enabled ? "Configured for future enforcement" : "Not configured")</small></div> }</div>
+            </GlassCard>
+        </div>
+        break;
+    case "monitor":
+        <div class="stat-grid compact-stats"><StatTile Icon="◉" Value="28" Label="Connected"/><StatTile Icon="✓" Value="21" Label="Answered 50%+"/><StatTile Icon="!" Value="2" Label="Attention" Tone="attention"/><StatTile Icon="×" Value="1" Label="Disconnected" Tone="critical"/><StatTile Icon="◷" Value="42:18" Label="Time remaining"/></div>
+        <div class="workspace-split monitor-layout">
+            <GlassCard Title="Hall A · live-looking monitor" Eyebrow="Data is simulated" Class="span-two">
+                <div class="candidate-grid">@foreach (var device in Devices.Where(d => d.CandidateName is not null).Take(28)) { <button type="button" class="candidate-card status-@DeviceTone(device.Status)" @onclick="() => SelectDevice(device)"><span class="profile-orb">@device.Code.Replace("PC-","")</span><span><strong>@device.CandidateName</strong><small>@device.Code · Q@(8 + int.Parse(device.Code[^2..]) % 19) of 40</small></span><StatusBadge Tone="@DeviceTone(device.Status)">@device.Status</StatusBadge></button> }</div>
+            </GlassCard>
+            <GlassCard Title="Selected session" Eyebrow="Candidate details">
+                @if (SelectedDevice is null) { <div class="empty-state"><span class="stat-icon"><AppIcon Name="user" /></span><h3>Select a candidate</h3><p>Open a monitor card to inspect local demo details.</p></div> }
+                else { <div class="candidate-detail"><div class="profile-orb">@SelectedDevice.Code.Replace("PC-","")</div><h3>@SelectedDevice.CandidateName</h3><p>@SelectedDevice.Code · @SelectedDevice.Status</p><div class="summary-list"><div><span>✓</span><strong>Last save</strong><small>12 seconds ago</small></div><div><span>◷</span><strong>Progress</strong><small>18 of 40 visited</small></div></div><a class="glass-button button-wide" href="/admin/devices/@SelectedDevice.Id">Open device detail</a></div> }
+            </GlassCard>
+        </div>
+        break;
+    case "reports":
+        <div class="report-grid">
+            <GlassCard Title="Completion overview" Eyebrow="Data Structures · Midterm" Class="span-two">
+                <div class="bar-chart" aria-label="Completion chart">@foreach (var point in Report) { <div><span>@point.Label</span><i style="--value:@point.Value"></i><strong>@point.Value</strong></div> }</div>
+            </GlassCard>
+            <GlassCard Title="Submission outcomes" Eyebrow="Mock data"><div class="donut-chart"><div><strong>92%</strong><span>submitted</span></div></div><p class="compact-copy">Charts use neutral luminance, text labels and values so color is never the only signal.</p></GlassCard>
+            <GlassCard Title="Device reliability" Eyebrow="Last seven demo days"><div class="metric-stack"><div><strong>98.4%</strong><span>Mock availability</span></div><div><strong>4</strong><span>Attention events</span></div><div><strong>2</strong><span>Offline devices</span></div></div></GlassCard>
+            <GlassCard Title="Export current view" Eyebrow="Safe mock CSV" Class="span-two"><p>The export contains demonstration categories and counts only—no real candidate data.</p><GlassButton Variant="primary" OnClick="PrepareExport">Prepare CSV export</GlassButton></GlassCard>
+        </div>
+        break;
+    case "notices":
+        <div class="workspace-split">
+            <GlassCard Title="Compose announcement" Eyebrow="Local demo inbox" Class="span-two">
+                <div class="field-group"><label for="notice-title">Title</label><input id="notice-title" @bind="NoticeTitle" /></div>
+                <div class="field-group"><label for="notice-body">Message</label><textarea id="notice-body" @bind="NoticeBody"></textarea></div>
+                <div class="inline-actions"><GlassButton Variant="primary" OnClick="PublishNotice">Publish to demo store</GlassButton><GlassButton OnClick="PreviewNotice">Preview student text</GlassButton></div>
+            </GlassCard>
+            <GlassCard Title="Notification inbox" Eyebrow="Recent activity"><div class="notification-list">@foreach (var notice in Notifications) { <div><span class="activity-mark tone-@SeverityTone(notice.Severity)"></span><span><strong>@notice.Title</strong><small>@notice.Body</small></span><time>@notice.At.ToString("HH:mm")</time></div> }</div></GlassCard>
+        </div>
+        break;
+    case "settings":
+        <div class="workspace-split">
+            <GlassCard Title="Institution settings" Eyebrow="Display and operating preferences" Class="span-two">
+                <div class="settings-grid"><div class="field-group"><label>Institution name</label><input value="Northbridge Institute" /></div><div class="field-group"><label>Time zone</label><select><option>Asia/Karachi · PKT</option></select></div><div class="field-group"><label>Opening time</label><input type="time" value="08:00" /></div><div class="field-group"><label>Closing time</label><input type="time" value="18:00" /></div></div>
+                <GlassButton Variant="primary" OnClick="SaveSettings">Save local preferences</GlassButton>
+            </GlassCard>
+            <GlassCard Title="Audit log" Eyebrow="Simulated actions"><div class="audit-list">@foreach (var entry in Audit.Take(10)) { <button type="button" @onclick="() => InspectAudit(entry)"><span>◇</span><span><strong>@entry.Action</strong><small>@entry.Actor · @entry.Target</small></span><time>@entry.At.ToString("HH:mm")</time></button> }</div></GlassCard>
+        </div>
+        break;
+}
+
+<GlassModal Open="DialogOpen" Title="@DialogTitle" Icon="@DialogIcon" Tone="@DialogTone" OnClose="CloseDialog">
+    <ChildContent><p>@DialogBody</p></ChildContent>
+    <Actions><GlassButton Variant="primary" OnClick="CloseDialog">OK</GlassButton></Actions>
+</GlassModal>
+<GlassModal Open="ResetOpen" Title="Reset all demo state?" Icon="!" Tone="critical" CloseOnBackdrop="false" OnClose="CloseDialog">
+    <ChildContent><p>This restores seed data for this browser circuit and clears local mock changes. No production data exists.</p></ChildContent>
+    <Actions><GlassButton OnClick="CloseDialog">Cancel</GlassButton><GlassButton Variant="danger" OnClick="Reset">Reset demo</GlassButton></Actions>
+</GlassModal>
+<ToastHost Title="@ToastTitle" Message="@Toast" Tone="@ToastTone" OnDismiss="DismissToast" />
+
+@code {
+    private string Kind => new Uri(Navigation.Uri).AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? "halls";
+    private string Title => Kind switch { "halls" => "Examination Halls", "exams" => "Examinations", "users" => "Users & Roles", "policies" => "Security Policies", "monitor" => "Live Monitoring", "reports" => "Reports & Analytics", "notices" => "Notifications & Announcements", _ => "Settings & Audit Log" };
+    private string Description => Kind switch { "halls" => "Manage capacities, seat groupings and simulated device assignments.", "exams" => "Inspect every draft, scheduled, active and completed examination.", "users" => "Maintain demonstration identities, role badges and access states.", "policies" => "Configure future policy intent without claiming enforcement.", "monitor" => "Review local, live-looking session state and simulated heartbeats.", "reports" => "Explore accessible neutral analytics generated from mock state.", "notices" => "Review notifications and publish stateful local announcements.", _ => "Manage display preferences and inspect every simulated state change." };
+    private List<Hall> Halls { get; set; } = [];
+    private List<Exam> Exams { get; set; } = [];
+    private List<User> Users { get; set; } = [];
+    private List<Device> Devices { get; set; } = [];
+    private List<Notification> Notifications { get; set; } = [];
+    private List<ReportPoint> Report { get; set; } = [];
+    private List<AuditEvent> Audit { get; set; } = [];
+    private Device? SelectedDevice { get; set; }
+    private string Search { get; set; } = string.Empty;
+    private string StatusFilter { get; set; } = "All states";
+    private string RoleFilter { get; set; } = "All roles";
+    private string NetworkPolicy { get; set; } = "Exam services only";
+    private string NoticeTitle { get; set; } = "Exam begins in 15 minutes";
+    private string NoticeBody { get; set; } = "Please take your assigned seat and review the candidate instructions.";
+    private string? CsvUrl { get; set; }
+    private bool DialogOpen { get; set; }
+    private bool ResetOpen { get; set; }
+    private string DialogTitle { get; set; } = string.Empty;
+    private string DialogBody { get; set; } = string.Empty;
+    private string DialogIcon { get; set; } = "✓";
+    private string DialogTone { get; set; } = "neutral";
+    private string? Toast { get; set; }
+    private string ToastTitle { get; set; } = string.Empty;
+    private string ToastTone { get; set; } = "neutral";
+    private List<PolicyOption> PolicyOptions { get; } = [new("Clipboard restriction", "Model copy and paste restrictions for a future agent.", true), new("Application switching", "Model the approved-app allow list.", true), new("Second-display check", "Ask a future agent to verify attached displays.", true), new("Restricted shortcuts", "Configure future OS-level shortcut policy.", true)];
+    private IEnumerable<Exam> FilteredExams => Exams.Where(exam => (string.IsNullOrWhiteSpace(Search) || exam.Title.Contains(Search, StringComparison.OrdinalIgnoreCase) || exam.Code.Contains(Search, StringComparison.OrdinalIgnoreCase)) && (StatusFilter == "All states" || exam.Status.ToString() == StatusFilter));
+    private IEnumerable<User> FilteredUsers => Users.Where(user => (string.IsNullOrWhiteSpace(Search) || user.DisplayName.Contains(Search, StringComparison.OrdinalIgnoreCase) || user.Email.Contains(Search, StringComparison.OrdinalIgnoreCase)) && (RoleFilter == "All roles" || user.Role.ToString() == RoleFilter));
+
+    protected override async Task OnInitializedAsync()
+    {
+        Halls = (await HallService.GetHallsAsync()).ToList(); Exams = (await ExamService.GetExamsAsync()).ToList(); Users = (await UserService.GetUsersAsync()).ToList(); Devices = (await DeviceService.GetDevicesAsync()).ToList(); Notifications = (await NotificationService.GetAsync()).ToList(); Report = (await ReportingService.GetCompletionAsync()).ToList(); Audit = (await Scenarios.GetAuditAsync()).ToList();
+    }
+    private string HallName(Guid? id) => Halls.FirstOrDefault(hall => hall.Id == id)?.Name ?? "Unassigned";
+    private static string AccessSummary(Role role) => role switch { Role.SuperAdmin => "Full staff administration", Role.Examiner => "Authoring and grading", Role.Invigilator => "Assigned sessions", _ => "Own attempts only" };
+    private static string DeviceTone(DeviceStatus status) => status switch { DeviceStatus.Attention => "attention", DeviceStatus.Offline => "critical", _ => "neutral" };
+    private static string SeverityTone(IncidentSeverity value) => value switch { IncidentSeverity.Critical => "critical", IncidentSeverity.Attention => "attention", _ => "neutral" };
+    private void SelectDevice(Device value) => SelectedDevice = value;
+    private async Task AddHall() { var hall = new Hall(Guid.NewGuid(), $"Hall {Halls.Count + 1}", "New demo location", 24); await HallService.SaveAsync(hall); Halls = (await HallService.GetHallsAsync()).ToList(); ShowToast("Hall added", "A 24-seat local demo hall was created."); }
+    private async Task EditHall(Hall hall) { var updated = hall with { Capacity = hall.Capacity + 4 }; await HallService.SaveAsync(updated); Halls = (await HallService.GetHallsAsync()).ToList(); ShowToast("Capacity updated", $"{hall.Name} now has {updated.Capacity} seats."); }
+    private void InspectExam(Exam exam) => ShowDialog(exam.Title, $"{exam.Code} is {exam.Status}. It has {exam.TotalMarks} marks, lasts {exam.Duration.TotalMinutes:0} minutes and uses {HallName(exam.HallId)}.", "▤");
+    private async Task AddUser() { var user = new User(Guid.NewGuid(), "New Demo Invigilator", $"invigilator{Users.Count}@examshield.demo", Role.Invigilator); await UserService.SaveAsync(user); Users = (await UserService.GetUsersAsync()).ToList(); ShowToast("Demo user created", user.Email); }
+    private async Task ToggleUser(User user) { await UserService.SetActiveAsync(user.Id, !user.IsActive); Users = (await UserService.GetUsersAsync()).ToList(); ShowToast("Access updated", $"{user.DisplayName} is now {(!user.IsActive ? "active" : "inactive")}."); }
+    private void SavePolicy() => ShowToast("Configuration saved", "Policy intent changed in the local demo store. Nothing was enforced.");
+    private async Task PrepareExport() { var csv = await ReportingService.ExportCsvAsync("completion"); CsvUrl = $"data:text/csv;charset=utf-8,{Uri.EscapeDataString(csv)}"; ShowToast("CSV ready", "Use Download mock CSV to save the generated report."); }
+    private async Task PublishNotice() { try { await NotificationService.PublishAsync(new Announcement(Guid.NewGuid(), NoticeTitle, NoticeBody, Clock.Now, DemoIds.Admin)); ShowToast("Announcement published", "Stored for this local demo session."); } catch (ArgumentException error) { ShowToast("Announcement not published", error.Message, "critical"); } }
+    private void PreviewNotice() => ShowDialog("Candidate preview", $"{NoticeTitle}\n\n{NoticeBody}", "♢");
+    private void SaveSettings() => ShowToast("Preferences saved", "Institution display preferences were updated locally.");
+    private void InspectAudit(AuditEvent item) => ShowDialog(item.Action, $"{item.At:dd MMM HH:mm} · {item.Actor}\n{item.Detail}\nSimulation: {item.IsSimulation}", "◇");
+    private void AskReset() => ResetOpen = true;
+    private async Task Reset() { await Scenarios.ResetAsync(); ResetOpen = false; Audit = (await Scenarios.GetAuditAsync()).ToList(); ShowToast("Demo restored", "All local fixtures returned to their initial state."); }
+    private void ShowDialog(string title, string body, string icon, string tone = "neutral") { DialogTitle = title; DialogBody = body; DialogIcon = icon; DialogTone = tone; DialogOpen = true; }
+    private void CloseDialog() { DialogOpen = false; ResetOpen = false; }
+    private void ShowToast(string title, string message, string tone = "neutral") { ToastTitle = title; Toast = message; ToastTone = tone; }
+    private void DismissToast() => Toast = null;
+    private sealed class PolicyOption(string title, string copy, bool enabled) { public string Title { get; } = title; public string Copy { get; } = copy; public bool Enabled { get; set; } = enabled; }
+}

@@ -1,0 +1,29 @@
+@page "/examiner"
+@inject IExamService ExamService
+@inject IQuestionBankService Questions
+
+<PageTitle>Examiner dashboard · ExamShield</PageTitle>
+<PageHeader Section="Examiner" Title="Good morning, Dr. Omar" Description="Continue authoring, prepare upcoming assessments and complete pending grading."><Actions><a class="glass-button button-primary" href="/examiner/builder">Create examination <span>→</span></a></Actions></PageHeader>
+
+<div class="stat-grid">
+    <StatTile Icon="✎" Value="@Exams.Count(e => e.Status == ExamStatus.Draft).ToString()" Label="Draft exams" />
+    <StatTile Icon="◷" Value="@Exams.Count(e => e.Status == ExamStatus.Scheduled).ToString()" Label="Upcoming" />
+    <StatTile Icon="◉" Value="@Exams.Count(e => e.Status == ExamStatus.Running).ToString()" Label="Active" Tone="attention" />
+    <StatTile Icon="✓" Value="@Exams.Count(e => e.Status == ExamStatus.Completed).ToString()" Label="Completed" />
+    <StatTile Icon="▤" Value="@QuestionCount.ToString()" Label="Question bank" />
+</div>
+<div class="admin-dashboard-grid">
+    <GlassCard Title="Upcoming timetable" Eyebrow="Your examinations" Class="span-two">
+        <div class="schedule-list">@foreach (var exam in Exams.Where(e => e.Status == ExamStatus.Scheduled)) { <a class="schedule-item" href="/examiner/schedule"><time>@exam.StartsAt.ToString("HH:mm")</time><span><strong>@exam.Title</strong><small>@exam.StartsAt.ToString("ddd, dd MMM") · @exam.Duration.TotalMinutes.ToString("0") min</small></span><StatusBadge>@exam.Status</StatusBadge><span>→</span></a> }</div>
+    </GlassCard>
+    <GlassCard Title="Pending grading" Eyebrow="Subjective responses"><div class="focus-ring"><div><strong>12</strong><span>responses</span></div></div><p class="compact-copy">Short-answer and essay responses from Database Systems need review.</p><a class="glass-button button-wide" href="/examiner/marking">Continue marking</a></GlassCard>
+    <GlassCard Title="Authoring shortcuts" Eyebrow="Build and revise"><div class="quick-grid"><a href="/examiner/question-editor"><span>✎</span><strong>New question</strong><small>Five supported types</small></a><a href="/examiner/questions"><span>▤</span><strong>Question bank</strong><small>Search and duplicate</small></a><a href="/examiner/assignments"><span>♙</span><strong>Assign students</strong><small>Review capacity</small></a><a href="/examiner/notices"><span>♢</span><strong>Instructions</strong><small>Candidate preview</small></a></div></GlassCard>
+    <GlassCard Title="Recent results" Eyebrow="Released assessments" Class="span-two"><div class="bar-chart"><div><span>Database Final</span><i style="--value:43"></i><strong>86%</strong></div><div><span>Algorithms Quiz</span><i style="--value:39"></i><strong>78%</strong></div><div><span>DS Practice</span><i style="--value:36"></i><strong>72%</strong></div></div></GlassCard>
+    <GlassCard Title="Announcements" Eyebrow="Department updates"><div class="notification-list"><div><span class="activity-mark"></span><span><strong>Moderation window</strong><small>Final papers are due for internal review by Friday.</small></span><time>08:30</time></div><div><span class="activity-mark tone-attention"></span><span><strong>Hall conflict</strong><small>Algorithms Quiz overlaps with Lab 2 maintenance.</small></span><time>Yesterday</time></div></div></GlassCard>
+</div>
+
+@code {
+    private List<Exam> Exams { get; set; } = [];
+    private int QuestionCount { get; set; }
+    protected override async Task OnInitializedAsync() { Exams = (await ExamService.GetExamsAsync()).ToList(); QuestionCount = (await Questions.SearchAsync()).Count; }
+}

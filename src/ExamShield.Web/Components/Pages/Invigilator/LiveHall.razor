@@ -1,0 +1,33 @@
+@page "/invigilator"
+@inject IDeviceService DeviceService
+@inject IIncidentService IncidentService
+
+<PageTitle>Live hall monitor · ExamShield</PageTitle>
+<PageHeader Section="Invigilation" Title="Hall A · Live Monitor" Description="Supervise the Data Structures midterm using deterministic candidate, heartbeat and incident fixtures."><Actions><StatusBadge Tone="ready">Session running · demo</StatusBadge><a class="glass-button" href="/invigilator/report">Session report</a></Actions></PageHeader>
+<div class="session-ribbon"><div><span class="eyebrow">Official demo start</span><strong>10:00 PKT</strong></div><div><span class="eyebrow">Current demo time</span><strong>10:17:42 PKT</strong></div><div class="session-countdown"><span class="eyebrow">Time remaining</span><strong>00:42:18</strong></div><div><span class="eyebrow">Examination</span><strong>DS-MID-26</strong></div></div>
+<div class="stat-grid compact-stats"><StatTile Icon="♙" Value="40" Label="Assigned"/><StatTile Icon="✓" Value="28" Label="Checked in"/><StatTile Icon="◉" Value="26" Label="In progress"/><StatTile Icon="!" Value="2" Label="Attention" Tone="attention"/><StatTile Icon="×" Value="1" Label="Offline" Tone="critical"/></div>
+<div class="invigilator-grid">
+    <GlassCard Title="Candidate sessions" Eyebrow="Compact monitoring rows" Class="span-two">
+        <div class="filter-row workspace-filter"><div class="search-field"><span>⌕</span><input placeholder="Search candidate or PC" @bind="Search" @bind:event="oninput" /></div><select @bind="Filter"><option>All sessions</option><option>Attention</option><option>Offline</option></select></div>
+        <div class="session-table" role="list">@foreach (var device in VisibleDevices.Take(28)) { <button role="listitem" class="@(Selected?.Id == device.Id ? "selected" : null)" @onclick="() => Selected = device"><span class="profile-orb">@device.Code.Replace("PC-","")</span><span><strong>@device.CandidateName</strong><small>@device.Code · last save @(int.Parse(device.Code[^2..]) + 3)s ago</small></span><span class="progress-cell"><progress value="@(10 + int.Parse(device.Code[^2..]) % 25)" max="40"></progress><small>Q@(10 + int.Parse(device.Code[^2..]) % 25) / 40</small></span><StatusBadge Tone="@Tone(device.Status)">@device.Status</StatusBadge></button> }</div>
+    </GlassCard>
+    <div class="invigilator-side">
+        <GlassCard Title="Selected candidate" Eyebrow="Role-limited detail">
+            @if (Selected is null) { <div class="empty-state"><span class="stat-icon"><AppIcon Name="user" /></span><h3>Select a session</h3><p>Review progress and approved interventions.</p></div> }
+            else { <div class="candidate-detail"><div class="profile-orb">@Selected.Code.Replace("PC-","")</div><h3>@Selected.CandidateName</h3><p>@Selected.Code · @Selected.Status</p><div class="summary-list"><div><span>✓</span><strong>Checked in</strong><small>10:01 PKT</small></div><div><span>◷</span><strong>Last save</strong><small>12 seconds ago</small></div><div><span>▤</span><strong>Progress</strong><small>18 answered · 2 flagged</small></div></div><a class="glass-button button-wide" href="/invigilator/candidate">Open candidate detail</a></div> }
+        </GlassCard>
+        <GlassCard Title="Incident feed" Eyebrow="Latest simulated events"><div class="notification-list">@foreach (var incident in Incidents.Take(4)) { <a href="/invigilator/incidents"><span class="activity-mark tone-@SeverityTone(incident.Severity)"></span><span><strong>@incident.Type</strong><small>@incident.Summary</small></span><time>@incident.OccurredAt.ToString("HH:mm")</time></a> }</div></GlassCard>
+    </div>
+</div>
+
+@code {
+    private List<Device> Devices { get; set; } = [];
+    private List<Incident> Incidents { get; set; } = [];
+    private Device? Selected { get; set; }
+    private string Search { get; set; } = string.Empty;
+    private string Filter { get; set; } = "All sessions";
+    private IEnumerable<Device> VisibleDevices => Devices.Where(d => d.CandidateName is not null && (string.IsNullOrWhiteSpace(Search) || d.Code.Contains(Search,StringComparison.OrdinalIgnoreCase) || d.CandidateName.Contains(Search,StringComparison.OrdinalIgnoreCase)) && (Filter == "All sessions" || Filter == "Attention" && d.Status == DeviceStatus.Attention || Filter == "Offline" && d.Status == DeviceStatus.Offline));
+    protected override async Task OnInitializedAsync() { Devices = (await DeviceService.GetDevicesAsync(DemoIds.HallA)).ToList(); Incidents = (await IncidentService.GetAsync(DemoIds.Session)).ToList(); Selected = Devices.FirstOrDefault(d => d.CandidateName is not null); }
+    private static string Tone(DeviceStatus status) => status switch { DeviceStatus.Attention => "attention", DeviceStatus.Offline => "critical", _ => "ready" };
+    private static string SeverityTone(IncidentSeverity severity) => severity switch { IncidentSeverity.Critical => "critical", IncidentSeverity.Attention => "attention", _ => "neutral" };
+}

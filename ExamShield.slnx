@@ -1,0 +1,19 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ExamShield.Contracts/ExamShield.Contracts.csproj" />
+    <Project Path="src/ExamShield.DemoData/ExamShield.DemoData.csproj" />
+    <Project Path="src/ExamShield.DeviceAgent/ExamShield.DeviceAgent.csproj" />
+    <Project Path="src/ExamShield.LocalPilot/ExamShield.LocalPilot.csproj" />
+    <Project Path="src/ExamShield.Provisioning/ExamShield.Provisioning.csproj" />
+    <Project Path="src/ExamShield.WindowsPolicies/ExamShield.WindowsPolicies.csproj" />
+    <Project Path="src/ExamShield.Web/ExamShield.Web.csproj" />
+    <Project Path="src/ExamShield.Student.Wpf/ExamShield.Student.Wpf.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/ExamShield.DeviceAgent.Tests/ExamShield.DeviceAgent.Tests.csproj" />
+    <Project Path="tests/ExamShield.LocalPilot.Tests/ExamShield.LocalPilot.Tests.csproj" />
+    <Project Path="tests/ExamShield.Provisioning.Tests/ExamShield.Provisioning.Tests.csproj" />
+    <Project Path="tests/ExamShield.Tests/ExamShield.Tests.csproj" />
+    <Project Path="tests/ExamShield.WindowsPolicies.Tests/ExamShield.WindowsPolicies.Tests.csproj" />
+  </Folder>
+</Solution>

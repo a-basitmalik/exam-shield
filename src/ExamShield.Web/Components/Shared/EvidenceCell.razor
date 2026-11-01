@@ -1,0 +1,8 @@
+<div class="evidence-cell evidence-@Tone"><AppIcon Name="@Icon" /><span>@Value</span></div>
+
+@code {
+    [Parameter] public EvidenceDisposition Value { get; set; }
+    private bool Positive => Value is EvidenceDisposition.Configured or EvidenceDisposition.Active or EvidenceDisposition.Verified;
+    private string Tone => Positive ? "positive" : Value == EvidenceDisposition.Failed ? "failed" : "untested";
+    private string Icon => Positive ? "check" : Value == EvidenceDisposition.Failed ? "close" : "warning";
+}

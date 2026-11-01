@@ -1,0 +1,15 @@
+<header class="page-header">
+    <div>
+        <div class="breadcrumb"><span>ExamShield</span><span>›</span><span>@Section</span></div>
+        <h1>@Title</h1>
+        @if (!string.IsNullOrWhiteSpace(Description)) { <p>@Description</p> }
+    </div>
+    <div class="page-actions">@Actions</div>
+</header>
+
+@code {
+    [Parameter] public string Section { get; set; } = "Workspace";
+    [Parameter] public string Title { get; set; } = string.Empty;
+    [Parameter] public string? Description { get; set; }
+    [Parameter] public RenderFragment? Actions { get; set; }
+}

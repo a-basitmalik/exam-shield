@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0B0D10" />
+    <meta name="description" content="ExamShield Phase 1 demonstration frontend" />
+    <base href="/" />
+    <link rel="icon" href="/favicon.svg" />
+    <link rel="stylesheet" href="/css/app.css?v=phase2-20261101" />
+    <HeadOutlet @rendermode="InteractiveServer" />
+</head>
+<body>
+    <Routes @rendermode="InteractiveServer" />
+    <div id="blazor-error-ui" role="alert">
+        A UI error occurred. Reload the demo to recover.
+        <a href="" class="reload">Reload</a>
+        <button class="dismiss" type="button" aria-label="Dismiss">×</button>
+    </div>
+    <script src="/_framework/blazor.web.js?v=phase2-20261101"></script>
+</body>
+</html>

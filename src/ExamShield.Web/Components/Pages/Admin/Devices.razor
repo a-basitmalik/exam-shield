@@ -1,0 +1,126 @@
+@page "/admin/devices"
+@inject IDeviceService DeviceService
+@inject IHallService HallService
+@inject IClock Clock
+
+<PageTitle>Device management · ExamShield</PageTitle>
+
+<PageHeader Section="Administration / Devices" Title="Device Management" Description="Select eligible computers, run a deterministic preflight, then simulate preparation or release. No physical device is controlled.">
+    <Actions>
+        <GlassButton OnClick="Refresh">↻ Refresh</GlassButton>
+        <GlassButton Variant="primary" Disabled="@(Selected.Count == 0)" OnClick="RunPreflight">Run mock preflight (@Selected.Count)</GlassButton>
+    </Actions>
+</PageHeader>
+
+<GlassCard Class="device-workspace">
+    <div class="device-toolbar">
+        <div class="field-inline">
+            <label for="hall">Hall</label>
+            <select id="hall" @bind="HallId" @bind:after="Load"><option value="@DemoIds.HallA">Hall A · Computer Lab 1</option></select>
+        </div>
+        <div class="search-field"><span aria-hidden="true">⌕</span><input aria-label="Search devices" placeholder="Search PC code or name" @bind="Search" @bind:event="oninput" /></div>
+        <div class="filter-tabs" role="group" aria-label="Device status">
+            @foreach (var value in Filters) { <button type="button" class="@(Filter == value ? "active" : null)" @onclick="() => Filter = value">@value <span>@Count(value)</span></button> }
+        </div>
+    </div>
+    <div class="selection-bar">
+        <div><strong>@Selected.Count selected</strong><span> · Last refreshed @LastRefresh.ToString("HH:mm:ss") PKT</span></div>
+        <div class="inline-actions">
+            <GlassButton Variant="ghost" OnClick="SelectReady">Select first 20 ready</GlassButton>
+            <GlassButton Variant="ghost" OnClick="SelectAllEligible">Select all eligible</GlassButton>
+            <GlassButton Variant="ghost" Disabled="@(Selected.Count == 0)" OnClick="Clear">Clear</GlassButton>
+            <GlassButton Disabled="@(!SelectedDevices.Any(device => device.Status is DeviceStatus.Locked or DeviceStatus.Running or DeviceStatus.Prepared))" OnClick="AskRelease">Release selected</GlassButton>
+        </div>
+    </div>
+
+    <div class="device-grid" role="list" aria-label="Hall A computers">
+        @foreach (var device in VisibleDevices)
+        {
+            var selected = Selected.Contains(device.Id);
+            <button type="button" role="listitem" class="device-tile status-@DeviceTone(device.Status) @(selected ? "selected" : null)" disabled="@(device.Status == DeviceStatus.Offline)" aria-pressed="@selected" title="@(device.Status == DeviceStatus.Offline ? "Offline devices cannot be selected" : $"Select {device.Code}")" @onclick="() => Toggle(device)">
+                <span class="device-screen" aria-hidden="true"><span></span></span>
+                <span><strong>@device.Code</strong><small>@device.Status</small></span>
+                @if (selected) { <span class="tile-check" aria-hidden="true">✓</span> }
+            </button>
+        }
+    </div>
+    @if (VisibleDevices.Count == 0)
+    {
+        <div class="empty-state"><span class="stat-icon"><AppIcon Name="search" /></span><h3>No matching devices</h3><p>Try a different status or search term. Existing selections remain unchanged.</p></div>
+    }
+    <footer class="device-legend">
+        <StatusBadge Tone="ready">Ready (@AllDevices.Count(d => d.Status is DeviceStatus.Ready or DeviceStatus.Released))</StatusBadge>
+        <StatusBadge Tone="attention">Attention (@AllDevices.Count(d => d.Status == DeviceStatus.Attention))</StatusBadge>
+        <StatusBadge Tone="critical">Offline (@AllDevices.Count(d => d.Status == DeviceStatus.Offline))</StatusBadge>
+        <StatusBadge>Locked / running (@AllDevices.Count(d => d.Status is DeviceStatus.Locked or DeviceStatus.Running))</StatusBadge>
+    </footer>
+</GlassCard>
+
+<GlassModal Open="PreflightOpen" Title="Preflight review" Icon="!" Tone="warning" CloseOnBackdrop="false" OnClose="CloseModals">
+    <ChildContent>
+        <p><strong>@Preflight.Count(result => result.Passed) ready</strong> and <strong>@Preflight.Count(result => !result.Passed) need review</strong>. The failures are intentionally deterministic for this flow.</p>
+        @foreach (var failure in Preflight.Where(result => !result.Passed))
+        {
+            <div class="preflight-failure"><strong>@DeviceName(failure.DeviceId)</strong><span>@failure.Checks.First(check => !check.Passed).Detail</span></div>
+        }
+    </ChildContent>
+    <Actions>
+        <GlassButton OnClick="CloseModals">Cancel</GlassButton>
+        <GlassButton Variant="primary" Disabled="@(Preflight.All(result => !result.Passed))" OnClick="ExcludeAndConfirm">Exclude failed & continue</GlassButton>
+    </Actions>
+</GlassModal>
+
+<GlassModal Open="ConfirmPrepareOpen" Title="Simulate Prepare & Lock?" Icon="◇" CloseOnBackdrop="false" OnClose="CloseModals">
+    <ChildContent><p>This updates @Selected.Count local demo device states and writes audit receipts. It does not enforce any Windows restriction.</p></ChildContent>
+    <Actions><GlassButton OnClick="CloseModals">Not yet</GlassButton><GlassButton Variant="primary" Busy="Busy" OnClick="Prepare">Confirm simulation</GlassButton></Actions>
+</GlassModal>
+
+<GlassModal Open="ReleaseOpen" Title="Release selected devices?" Icon="↗" CloseOnBackdrop="false" OnClose="CloseModals">
+    <ChildContent><p>Selected prepared or running devices will move to Released in this demo session.</p></ChildContent>
+    <Actions><GlassButton OnClick="CloseModals">Cancel</GlassButton><GlassButton Variant="primary" OnClick="Release">Simulate release</GlassButton></Actions>
+</GlassModal>
+
+<ToastHost Title="@ToastTitle" Message="@Toast" Tone="@ToastTone" Icon="@ToastIcon" OnDismiss="DismissToast" />
+
+@code {
+    private static readonly string[] Filters = ["All", "Ready", "Attention", "Offline", "Locked"];
+    private List<Device> AllDevices { get; set; } = [];
+    private HashSet<Guid> Selected { get; } = [];
+    private IReadOnlyList<DevicePreflightResult> Preflight { get; set; } = [];
+    private string Filter { get; set; } = "All";
+    private string Search { get; set; } = string.Empty;
+    private Guid HallId { get; set; } = DemoIds.HallA;
+    private DateTimeOffset LastRefresh { get; set; }
+    private bool PreflightOpen { get; set; }
+    private bool ConfirmPrepareOpen { get; set; }
+    private bool ReleaseOpen { get; set; }
+    private bool Busy { get; set; }
+    private string? Toast { get; set; }
+    private string ToastTitle { get; set; } = string.Empty;
+    private string ToastTone { get; set; } = "neutral";
+    private string ToastIcon { get; set; } = "✓";
+
+    private List<Device> VisibleDevices => AllDevices.Where(device =>
+        (string.IsNullOrWhiteSpace(Search) || device.Code.Contains(Search, StringComparison.OrdinalIgnoreCase) || device.Name.Contains(Search, StringComparison.OrdinalIgnoreCase)) &&
+        (Filter == "All" || Filter == "Ready" && device.Status is DeviceStatus.Ready or DeviceStatus.Released || Filter == "Attention" && device.Status == DeviceStatus.Attention || Filter == "Offline" && device.Status == DeviceStatus.Offline || Filter == "Locked" && device.Status is DeviceStatus.Locked or DeviceStatus.Running or DeviceStatus.Prepared)).ToList();
+    private IEnumerable<Device> SelectedDevices => AllDevices.Where(device => Selected.Contains(device.Id));
+
+    protected override async Task OnInitializedAsync() => await Load();
+    private async Task Load() { AllDevices = (await DeviceService.GetDevicesAsync(HallId)).ToList(); LastRefresh = Clock.Now; }
+    private async Task Refresh() { await Load(); ShowToast("Inventory refreshed", "The deterministic demo inventory is current."); }
+    private void Toggle(Device device) { if (!Selected.Add(device.Id)) Selected.Remove(device.Id); }
+    private void SelectReady() { Selected.Clear(); foreach (var device in AllDevices.Where(device => device.Status is DeviceStatus.Ready or DeviceStatus.Released).Take(20)) Selected.Add(device.Id); ShowToast("20 devices selected", "Eligible Hall A computers are ready for preflight."); }
+    private void SelectAllEligible() { Selected.Clear(); foreach (var device in AllDevices.Where(device => device.Status is not DeviceStatus.Offline and not DeviceStatus.Attention)) Selected.Add(device.Id); }
+    private void Clear() => Selected.Clear();
+    private int Count(string filter) => filter switch { "Ready" => AllDevices.Count(d => d.Status is DeviceStatus.Ready or DeviceStatus.Released), "Attention" => AllDevices.Count(d => d.Status == DeviceStatus.Attention), "Offline" => AllDevices.Count(d => d.Status == DeviceStatus.Offline), "Locked" => AllDevices.Count(d => d.Status is DeviceStatus.Locked or DeviceStatus.Running or DeviceStatus.Prepared), _ => AllDevices.Count };
+    private static string DeviceTone(DeviceStatus status) => status switch { DeviceStatus.Attention => "attention", DeviceStatus.Offline => "critical", DeviceStatus.Locked or DeviceStatus.Running or DeviceStatus.Prepared => "locked", _ => "ready" };
+    private async Task RunPreflight() { Preflight = await DeviceService.PreflightAsync(Selected.ToArray()); PreflightOpen = true; }
+    private void ExcludeAndConfirm() { foreach (var failure in Preflight.Where(result => !result.Passed)) Selected.Remove(failure.DeviceId); PreflightOpen = false; ConfirmPrepareOpen = true; }
+    private async Task Prepare() { Busy = true; var receipts = await DeviceService.ExecuteAsync(CommandKind.PrepareAndLock, Selected.ToArray()); Busy = false; ConfirmPrepareOpen = false; await Load(); ShowToast("Preparation simulated", $"{receipts.Count(receipt => receipt.Acknowledged)} acknowledgements recorded. No real lock was applied."); }
+    private void AskRelease() => ReleaseOpen = true;
+    private async Task Release() { var ids = SelectedDevices.Where(device => device.Status is DeviceStatus.Locked or DeviceStatus.Running or DeviceStatus.Prepared).Select(device => device.Id).ToArray(); var receipts = await DeviceService.ExecuteAsync(CommandKind.Release, ids); ReleaseOpen = false; await Load(); ShowToast("Devices released", $"{receipts.Count(receipt => receipt.Acknowledged)} local states updated."); }
+    private void CloseModals() { PreflightOpen = false; ConfirmPrepareOpen = false; ReleaseOpen = false; }
+    private string DeviceName(Guid id) => AllDevices.First(device => device.Id == id).Code;
+    private void ShowToast(string title, string message, string tone = "neutral", string icon = "✓") { ToastTitle = title; Toast = message; ToastTone = tone; ToastIcon = icon; }
+    private void DismissToast() => Toast = null;
+}

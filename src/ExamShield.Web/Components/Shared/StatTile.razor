@@ -1,0 +1,11 @@
+<div class="stat-tile tone-@Tone.ToLowerInvariant()">
+    <span class="stat-icon" aria-hidden="true"><AppIcon Name="@Icon" /></span>
+    <div><strong>@Value</strong><span>@Label</span></div>
+</div>
+
+@code {
+    [Parameter] public string Icon { get; set; } = "◇";
+    [Parameter] public string Value { get; set; } = "0";
+    [Parameter] public string Label { get; set; } = string.Empty;
+    [Parameter] public string Tone { get; set; } = "neutral";
+}

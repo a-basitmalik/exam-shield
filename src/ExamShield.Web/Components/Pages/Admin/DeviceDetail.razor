@@ -1,0 +1,27 @@
+@page "/admin/devices/{Id:guid}"
+@inject IDeviceService Devices
+
+<PageTitle>Device detail · ExamShield</PageTitle>
+@if (Device is null)
+{
+    <section class="empty-state glass-card"><span class="stat-icon"><AppIcon Name="close" /></span><h1>Device not found</h1><p>The requested deterministic demo device does not exist.</p><a class="glass-button" href="/admin/devices">Back to devices</a></section>
+}
+else
+{
+    <PageHeader Section="@($"Administration / Devices / {Device.Code}")" Title="@Device.Code" Description="@($"Identity, readiness and simulated activity for {Device.Name}.")"><Actions><a class="glass-button" href="/admin/devices">← Device grid</a><GlassButton Variant="primary" OnClick="RunRepair">Run demo repair</GlassButton></Actions></PageHeader>
+    <div class="workspace-split">
+        <GlassCard Title="Device identity" Eyebrow="Enrolled endpoint" Class="span-two"><div class="detail-grid"><div><span>Name</span><strong>@Device.Name</strong></div><div><span>Status</span><StatusBadge Tone="@(Device.Status == DeviceStatus.Offline ? "critical" : "ready")">@Device.Status</StatusBadge></div><div><span>Operating system</span><strong>@Device.OperatingSystem</strong></div><div><span>Mock agent</span><strong>@Device.AgentVersion</strong></div><div><span>Last seen</span><strong>@Device.LastSeen.ToString("dd MMM HH:mm:ss")</strong></div><div><span>Policy</span><strong>Standard Exam Mode · config only</strong></div></div></GlassCard>
+        <GlassCard Title="Readiness checklist" Eyebrow="Simulated checks"><div class="summary-list"><div><span>✓</span><strong>Exam client</strong><small>Mock version is current</small></div><div><span>✓</span><strong>Network route</strong><small>Demo service reachable</small></div><div><span>◇</span><strong>Display policy</strong><small>No enforcement in Phase 1</small></div><div><span>✓</span><strong>Storage</strong><small>Demo capacity available</small></div></div></GlassCard>
+        <GlassCard Title="Assigned session" Eyebrow="Current fixture"><div class="candidate-detail"><h3>@(Device.CandidateName ?? "Not assigned")</h3><p>Data Structures — Midterm</p><StatusBadge>@(Device.AssignedExamId is null ? "Available" : "Assigned")</StatusBadge></div></GlassCard>
+        <GlassCard Title="Status timeline" Eyebrow="Mock device events" Class="span-two"><div class="timeline-list"><div><span></span><div><strong>Heartbeat received</strong><small>Local demo state refreshed.</small></div><time>09:14</time></div><div><span></span><div><strong>Readiness evaluated</strong><small>Three simulated checks passed.</small></div><time>09:10</time></div><div><span></span><div><strong>Device enrolled</strong><small>Seed fixture loaded for Hall A.</small></div><time>08:00</time></div></div></GlassCard>
+    </div>
+}
+<ToastHost Title="Demo repair complete" Message="@Toast" OnDismiss="() => Toast = null" />
+
+@code {
+    [Parameter] public Guid Id { get; set; }
+    private Device? Device { get; set; }
+    private string? Toast { get; set; }
+    protected override async Task OnParametersSetAsync() => Device = await Devices.GetDeviceAsync(Id);
+    private void RunRepair() => Toast = "Readiness was refreshed locally. No operating-system action was performed.";
+}

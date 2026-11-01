@@ -1,0 +1,22 @@
+<section class="glass-card @Class" aria-label="@AriaLabel">
+    @if (!string.IsNullOrWhiteSpace(Eyebrow) || !string.IsNullOrWhiteSpace(Title) || Header is not null)
+    {
+        <header class="card-header">
+            <div>
+                @if (!string.IsNullOrWhiteSpace(Eyebrow)) { <span class="eyebrow">@Eyebrow</span> }
+                @if (!string.IsNullOrWhiteSpace(Title)) { <h2>@Title</h2> }
+            </div>
+            @Header
+        </header>
+    }
+    @ChildContent
+</section>
+
+@code {
+    [Parameter] public string? Title { get; set; }
+    [Parameter] public string? Eyebrow { get; set; }
+    [Parameter] public string? Class { get; set; }
+    [Parameter] public string? AriaLabel { get; set; }
+    [Parameter] public RenderFragment? Header { get; set; }
+    [Parameter] public RenderFragment? ChildContent { get; set; }
+}

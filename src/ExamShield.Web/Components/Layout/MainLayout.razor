@@ -1,0 +1,151 @@
+@inherits LayoutComponentBase
+@implements IDisposable
+@inject DemoStore Store
+@inject NavigationManager Navigation
+
+@if (IsPublicPage)
+{
+    <main class="public-shell">@Body</main>
+}
+else if (Store.CurrentUser is null)
+{
+    <main class="public-shell">
+        <section class="route-blocked glass-card">
+            <ShieldMark Large />
+            <span class="eyebrow">Mock access boundary</span>
+            <h1>Sign in to open this workspace</h1>
+            <p>Phase 1 uses local role-aware routing for demonstration only. It is not production authentication.</p>
+            <GlassButton Variant="primary" OnClick="GoToLogin">Return to sign in</GlassButton>
+        </section>
+    </main>
+}
+else if (!RoleMatchesPath(Store.CurrentUser.Role, Path))
+{
+    <main class="public-shell">
+        <section class="route-blocked glass-card">
+            <div class="modal-emblem tone-warning" aria-hidden="true"><AppIcon Name="warning" /></div>
+            <span class="eyebrow">403 · Role limited</span>
+            <h1>This area is outside your demo role</h1>
+            <p>@Store.CurrentUser.Role accounts cannot open @Path. Use the navigation provided for this role or switch accounts.</p>
+            <div class="inline-actions">
+                <GlassButton Variant="primary" OnClick="GoHome">Open my dashboard</GlassButton>
+                <GlassButton OnClick="SignOut">Switch role</GlassButton>
+            </div>
+        </section>
+    </main>
+}
+else
+{
+    <div class="app-shell">
+        <aside class="sidebar" aria-label="Primary navigation">
+            <a class="brand" href="@HomeFor(Store.CurrentUser.Role)">
+                <ShieldMark />
+                <span><strong>ExamShield</strong><small>Phase 2 · Pilot UI</small></span>
+            </a>
+            <nav>
+                @foreach (var item in ItemsFor(Store.CurrentUser.Role))
+                {
+                    <NavLink href="@item.Href" Match="@(item.Exact ? NavLinkMatch.All : NavLinkMatch.Prefix)" class="nav-link">
+                        <span class="nav-icon" aria-hidden="true"><AppIcon Name="@item.Icon" /></span><span>@item.Label</span>
+                    </NavLink>
+                }
+            </nav>
+            <div class="sidebar-foot">
+                <div class="profile-orb">@Initials(Store.CurrentUser.DisplayName)</div>
+                <div><strong>@Store.CurrentUser.DisplayName</strong><small>@RoleLabel(Store.CurrentUser.Role)</small></div>
+                <button class="icon-button" aria-label="Sign out" title="Sign out" @onclick="SignOut">↗</button>
+            </div>
+        </aside>
+        <div class="shell-main">
+            <header class="topbar">
+                <div class="demo-notice"><span class="status-dot"></span> Simulation only · no real device controls</div>
+                <div class="topbar-actions">
+                    <a href="/help" class="icon-button" aria-label="Help">?</a>
+                    <a href="/notifications" class="icon-button notification-button" aria-label="Notifications">♢<span>3</span></a>
+                    <time datetime="2026-11-01T09:15:00+05:00">Sun, 01 Nov · 09:15 PKT</time>
+                </div>
+            </header>
+            <main class="page-surface">@Body</main>
+        </div>
+    </div>
+}
+
+@code {
+    private string Path => new Uri(Navigation.Uri).AbsolutePath.ToLowerInvariant();
+    private bool IsPublicPage => Path is "/" or "/login" or "/style-showcase";
+
+    protected override async Task OnInitializedAsync()
+    {
+        Navigation.LocationChanged += LocationChanged;
+        if (Store.CurrentUser is null && TryGetRequestedDemoRole(out var role))
+        {
+            var email = role switch { Role.Examiner => "examiner@examshield.demo", Role.Invigilator => "invigilator@examshield.demo", _ => "admin@examshield.demo" };
+            await Store.SignInAsync(email, "demo123", role);
+        }
+    }
+    private void LocationChanged(object? sender, LocationChangedEventArgs args) => InvokeAsync(StateHasChanged);
+
+    private static bool RoleMatchesPath(Role role, string path)
+    {
+        if (path.StartsWith("/admin")) return role == Role.SuperAdmin;
+        if (path.StartsWith("/examiner")) return role == Role.Examiner;
+        if (path.StartsWith("/invigilator")) return role == Role.Invigilator;
+        return true;
+    }
+
+    private bool TryGetRequestedDemoRole(out Role role)
+    {
+        var query = new Uri(Navigation.Uri).Query;
+        foreach (var candidate in new[] { Role.SuperAdmin, Role.Examiner, Role.Invigilator })
+        {
+            if (query.Contains($"demoRole={candidate}", StringComparison.OrdinalIgnoreCase)) { role = candidate; return true; }
+        }
+        role = default;
+        return false;
+    }
+
+    private static string HomeFor(Role role) => role switch
+    {
+        Role.SuperAdmin => "/admin",
+        Role.Examiner => "/examiner",
+        Role.Invigilator => "/invigilator",
+        _ => "/login"
+    };
+
+    private void GoToLogin() => Navigation.NavigateTo("/login");
+    private void GoHome() => Navigation.NavigateTo(HomeFor(Store.CurrentUser!.Role));
+    private async Task SignOut() { await Store.SignOutAsync(); Navigation.NavigateTo("/login"); }
+    private static string Initials(string value) => string.Concat(value.Split(' ', StringSplitOptions.RemoveEmptyEntries).Take(2).Select(part => part[0]));
+    private static string RoleLabel(Role role) => role switch { Role.SuperAdmin => "Super Administrator", Role.Examiner => "Examiner", Role.Invigilator => "Invigilator", _ => "Student" };
+
+    private static IReadOnlyList<NavItem> ItemsFor(Role role) => role switch
+    {
+        Role.SuperAdmin =>
+        [
+            new("dashboard", "Dashboard", "/admin", true), new("devices", "Devices", "/admin/devices"), new("control", "Control Center", "/admin/exam-control"),
+            new("shield", "Pilot Readiness", "/admin/pilot"),
+            new("halls", "Halls", "/admin/halls"), new("exams", "Examinations", "/admin/exams"), new("users", "Users & Roles", "/admin/users"),
+            new("policies", "Security Policies", "/admin/policies"), new("monitor", "Live Monitoring", "/admin/monitor"), new("reports", "Reports", "/admin/reports"),
+            new("notices", "Notices", "/admin/notices"), new("settings", "Settings & Audit", "/admin/settings")
+        ],
+        Role.Examiner =>
+        [
+            new("dashboard", "Dashboard", "/examiner", true), new("exams", "Question Bank", "/examiner/questions"), new("edit", "Question Editor", "/examiner/question-editor"),
+            new("control", "Exam Builder", "/examiner/builder"), new("devices", "Exam Preview", "/examiner/preview"), new("time", "Scheduling", "/examiner/schedule"),
+            new("shield", "Security Profile", "/examiner/security-profile"),
+            new("users", "Student Assignment", "/examiner/assignments"), new("check", "Marking", "/examiner/marking"), new("reports", "Results", "/examiner/results"),
+            new("notices", "Instructions", "/examiner/notices")
+        ],
+        Role.Invigilator =>
+        [
+            new("monitor", "Live Hall", "/invigilator", true), new("users", "Candidate Detail", "/invigilator/candidate"), new("warning", "Incident Center", "/invigilator/incidents"),
+            new("shield", "Pilot Health", "/invigilator/pilot-health"),
+            new("time", "Exam Timeline", "/invigilator/timeline"), new("notices", "Announcements", "/invigilator/announcements"), new("help", "Assistance", "/invigilator/assistance"),
+            new("reports", "Session Report", "/invigilator/report")
+        ],
+        _ => []
+    };
+
+    public void Dispose() => Navigation.LocationChanged -= LocationChanged;
+    private sealed record NavItem(string Icon, string Label, string Href, bool Exact = false);
+}

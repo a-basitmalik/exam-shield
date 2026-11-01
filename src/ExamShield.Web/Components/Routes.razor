@@ -1,0 +1,16 @@
+@inject NavigationManager Navigation
+
+<Router AppAssembly="typeof(Program).Assembly">
+    <Found Context="routeData">
+        @* Multiple URLs intentionally share workspace component types. Keying the
+           RouteView by URI prevents Blazor from reusing a page instance whose
+           content was created for the previous URL. *@
+        <RouteView @key="Navigation.Uri" RouteData="routeData" DefaultLayout="typeof(MainLayout)" />
+        <FocusOnNavigate RouteData="routeData" Selector="h1" />
+    </Found>
+    <NotFound>
+        <LayoutView Layout="typeof(MainLayout)">
+            <NotFoundPage />
+        </LayoutView>
+    </NotFound>
+</Router>

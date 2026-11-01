@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../ExamShield.Contracts/ExamShield.Contracts.csproj" />
+    <ProjectReference Include="../ExamShield.DemoData/ExamShield.DemoData.csproj" />
+    <ProjectReference Include="../ExamShield.WindowsPolicies/ExamShield.WindowsPolicies.csproj" />
+  </ItemGroup>
+</Project>

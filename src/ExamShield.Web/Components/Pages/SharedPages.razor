@@ -1,0 +1,34 @@
+@page "/notifications"
+@page "/help"
+@inject NavigationManager Navigation
+@inject INotificationService NotificationsService
+
+<PageTitle>@Title · ExamShield</PageTitle>
+<PageHeader Section="ExamShield" Title="@Title" Description="@Description" />
+
+@if (IsHelp)
+{
+    <div class="help-grid">
+        <GlassCard Title="Phase 1 boundaries" Eyebrow="Important"><div class="policy-banner"><span>!</span><p>ExamShield Phase 1 is an interaction-complete frontend demonstration. It does not authenticate against a server, enforce device lockdown, block shortcuts, synchronize processes or upload real answers.</p></div><div class="summary-list"><div><span>✓</span><strong>Available now</strong><small>Four portal UIs, deterministic mock flows and local state.</small></div><div><span>→</span><strong>Future integration</strong><small>FastAPI REST/WebSocket services, signed authorization and server timing.</small></div><div><span>◇</span><strong>Future Windows agent</strong><small>Feasibility-tested policy enforcement and acknowledgements.</small></div></div></GlassCard>
+        <GlassCard Title="Keyboard & accessibility" Eyebrow="Built in"><div class="access-list"><div><strong>Tab / Shift+Tab</strong><span>Move through interactive controls.</span></div><div><strong>Enter / Space</strong><span>Activate focused buttons and selections.</span></div><div><strong>Escape</strong><span>Close supported dialogs.</span></div><div><strong>Reduced motion</strong><span>Honors the operating system or browser setting.</span></div></div></GlassCard>
+        <GlassCard Title="Demo accounts" Eyebrow="Password · demo123"><div class="access-list"><div><strong>admin@examshield.demo</strong><span>Super Administrator</span></div><div><strong>examiner@examshield.demo</strong><span>Examiner</span></div><div><strong>invigilator@examshield.demo</strong><span>Invigilator</span></div><div><strong>student@examshield.demo</strong><span>Separate Windows WPF app</span></div></div></GlassCard>
+        <GlassCard Title="Feedback" Eyebrow="Local demonstration"><div class="field-group"><label>Describe an issue or suggestion</label><textarea @bind="Feedback"></textarea></div><GlassButton Variant="primary" Disabled="@(string.IsNullOrWhiteSpace(Feedback))" OnClick="SubmitFeedback">Save local feedback</GlassButton></GlassCard>
+    </div>
+}
+else
+{
+    <GlassCard Title="Notification inbox" Eyebrow="Current demo session"><div class="notification-inbox">@foreach (var notice in Notifications) { <article><span class="activity-mark tone-@Tone(notice.Severity)"></span><div><StatusBadge Tone="@Tone(notice.Severity)">@notice.Severity</StatusBadge><h3>@notice.Title</h3><p>@notice.Body</p><small>@notice.At.ToString("dd MMM yyyy · HH:mm") PKT</small></div>@if (!string.IsNullOrWhiteSpace(notice.Route)) { <a class="glass-button" href="@notice.Route">Open</a> }</article> }</div></GlassCard>
+}
+<ToastHost Title="Feedback saved" Message="@Toast" OnDismiss="() => Toast = null" />
+
+@code {
+    private bool IsHelp => new Uri(Navigation.Uri).AbsolutePath == "/help";
+    private string Title => IsHelp ? "Help & Phase 1 Guide" : "Notifications";
+    private string Description => IsHelp ? "Understand controls, demo credentials, accessibility and the boundary between simulation and production." : "Review attention items, system information and authoring updates.";
+    private List<Notification> Notifications { get; set; } = [];
+    private string Feedback { get; set; } = string.Empty;
+    private string? Toast { get; set; }
+    protected override async Task OnInitializedAsync() => Notifications = (await NotificationsService.GetAsync()).ToList();
+    private static string Tone(IncidentSeverity severity) => severity switch { IncidentSeverity.Critical => "critical", IncidentSeverity.Attention => "attention", _ => "neutral" };
+    private void SubmitFeedback() { Toast = "Your note was stored for this browser circuit only."; Feedback = string.Empty; }
+}

@@ -1,0 +1,52 @@
+@page "/invigilator/pilot-health"
+@rendermode InteractiveServer
+@inject IPhase2PilotProvider Pilot
+
+<PageTitle>Pilot health · ExamShield</PageTitle>
+<PageHeader Section="Invigilation / Phase 2" Title="Pilot Health & Assistance" Description="View evidence age, agent health and recovery guidance without privileged device controls." />
+
+@if (Snapshot is null)
+{
+    <section class="glass-card pilot-loading"><span class="button-spinner"></span><strong>Loading health…</strong></section>
+}
+else
+{
+    <section class="pilot-source-banner @(Snapshot.Source == PilotDeviceSource.Simulation ? "source-simulated" : "source-device")"><AppIcon Name="@(Snapshot.State == SecuritySessionState.RestrictedSessionVerified ? "check" : "warning")" /><div><strong>@HealthTitle</strong><span>@Snapshot.StatusExplanation</span></div><StatusBadge Tone="@(Snapshot.State == SecuritySessionState.RestrictedSessionVerified ? "ready" : "critical")">@HealthBadge</StatusBadge></section>
+    <div class="health-grid">
+        <GlassCard Title="PC-01" Eyebrow="Agent and evidence health">
+            <div class="health-hero"><div class="pilot-device-icon tone-critical"><AppIcon Name="devices" /></div><div><strong>@Snapshot.State</strong><span>@Snapshot.StatusExplanation</span></div></div>
+            <div class="detail-grid"><div><span>Agent</span><strong>@(Snapshot.Health?.IsRunning == true ? "Running" : "Disconnected")</strong></div><div><span>IPC</span><strong>@(Snapshot.Health?.IpcAvailable == true ? "Available" : "Unknown")</strong></div><div><span>Last native verification</span><strong>@(Snapshot.LastVerifiedAtUtc?.ToString("u") ?? "Never")</strong></div><div><span>Source</span><strong>@Snapshot.Source</strong></div></div>
+            <GlassButton Busy="Refreshing" OnClick="Refresh" Class="button-wide">Refresh read-only health</GlassButton>
+        </GlassCard>
+        <GlassCard Title="Assistance workflow" Eyebrow="Escalate safely">
+            <div class="summary-list"><div><span>1</span><strong>Keep the candidate waiting</strong><small>Unknown status is not a verified restriction.</small></div><div><span>2</span><strong>Contact the approved IT operator</strong><small>Use a separate administrator session and recovery runbook.</small></div><div><span>3</span><strong>Preserve local work</strong><small>Do not force sign-out before answer-save state is checked.</small></div><div><span>4</span><strong>Record the evidence reference</strong><small>Never include answers, credentials or typed text.</small></div></div>
+            <GlassButton Variant="primary" OnClick="RecordAssistance" Class="button-wide">Record simulated assistance note</GlassButton>
+        </GlassCard>
+        <GlassCard Title="Diagnostics timeline" Eyebrow="Read only · redacted" Class="span-two">
+            <div class="diagnostics-timeline">
+                @foreach (var item in Events)
+                {
+                    <article><span class="activity-mark tone-@(item.Severity == IncidentSeverity.Attention ? "attention" : "neutral")"></span><div><div class="event-title"><strong>@item.EventType</strong><StatusBadge>@item.Source.ToString().ToLowerInvariant()</StatusBadge></div><p>@item.RedactedDetails</p><small>@item.OccurredAtUtc.ToString("u") · @item.Result</small></div></article>
+                }
+            </div>
+        </GlassCard>
+    </div>
+}
+<ToastHost Title="Assistance note" Message="@Toast" OnDismiss="() => Toast = null" />
+
+@code {
+    private PilotDeviceSnapshot? Snapshot { get; set; }
+    private IReadOnlyList<StructuredDeviceEvent> Events { get; set; } = [];
+    private bool Refreshing { get; set; }
+    private string? Toast { get; set; }
+    private string HealthTitle => Snapshot?.State == SecuritySessionState.RestrictedSessionVerified ? "Restricted Session Verified" : Snapshot?.Health?.IpcAvailable == true ? "Evidence incomplete" : "Unknown / Disconnected";
+    private string HealthBadge => Snapshot?.State == SecuritySessionState.RestrictedSessionVerified ? "VERIFIED" : "NOT SECURELY LOCKED";
+    protected override async Task OnInitializedAsync() => await Load();
+    private async Task Load()
+    {
+        Snapshot = (await Pilot.GetDevicesAsync()).FirstOrDefault();
+        Events = Snapshot is null ? [] : await Pilot.GetRecentEventsAsync(Snapshot.DeviceId);
+    }
+    private async Task Refresh() { Refreshing = true; await Load(); Refreshing = false; Toast = "Simulation health refreshed. Native status remains unavailable."; }
+    private void RecordAssistance() => Toast = "A local simulated note was recorded. No device command was sent.";
+}

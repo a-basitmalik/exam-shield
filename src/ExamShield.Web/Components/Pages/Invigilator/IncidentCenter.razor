@@ -1,0 +1,32 @@
+@page "/invigilator/incidents"
+@inject IIncidentService IncidentService
+
+<PageTitle>Incident center · ExamShield</PageTitle>
+<PageHeader Section="Invigilation / Hall A" Title="Incident Center" Description="Review simulated policy and technical events, add auditable notes, then resolve or escalate them." />
+<div class="incident-layout">
+    <GlassCard Title="Incident queue" Eyebrow="@($"{Filtered.Count()} visible")" Class="incident-list-card"><div class="filter-row workspace-filter"><select @bind="SeverityFilter"><option>All severities</option>@foreach (var value in Enum.GetNames<IncidentSeverity>()) { <option>@value</option> }</select><select @bind="StatusFilter"><option>All states</option><option>Open</option><option>Escalated</option><option>Resolved</option></select></div><div class="incident-list">@foreach (var incident in Filtered) { <button type="button" class="@(Selected?.Id == incident.Id ? "selected" : null)" @onclick="() => Selected = incident"><span class="activity-mark tone-@Tone(incident.Severity)"></span><span><strong>@incident.Type</strong><small>@incident.Summary</small><em>@incident.OccurredAt.ToString("HH:mm") · @incident.Status</em></span></button> }</div></GlassCard>
+    <GlassCard Title="Incident review" Eyebrow="Simulated event" Class="incident-detail-card">
+        @if (Selected is null) { <div class="empty-state"><span class="stat-icon"><AppIcon Name="warning" /></span><h3>Select an incident</h3><p>Review details and role-appropriate actions.</p></div> }
+        else { <div class="incident-heading"><div class="modal-emblem tone-@Tone(Selected.Severity)"><AppIcon Name="warning" /></div><div><StatusBadge Tone="@Tone(Selected.Severity)">@Selected.Severity</StatusBadge><h2>@Selected.Type</h2><p>@Selected.Summary</p></div></div><div class="detail-grid"><div><span>Occurred</span><strong>@Selected.OccurredAt.ToString("dd MMM · HH:mm:ss")</strong></div><div><span>Status</span><strong>@Selected.Status</strong></div><div><span>Device</span><strong>@(Selected.DeviceId?.ToString()[^4..] ?? "Session-wide")</strong></div><div><span>Source</span><strong>Deterministic demo fixture</strong></div></div><div class="field-group incident-note"><label for="note">Invigilator note</label><textarea id="note" @bind="Note" placeholder="Record factual observations"></textarea></div><div class="inline-actions"><GlassButton OnClick="SaveNote">Save note</GlassButton><GlassButton Variant="primary" Disabled="@(Selected.Status == "Resolved")" OnClick="Resolve">Resolve</GlassButton><GlassButton Variant="danger" Disabled="@(Selected.Status == "Escalated")" OnClick="Escalate">Escalate</GlassButton></div>@if (!string.IsNullOrWhiteSpace(Selected.Note)) { <div class="saved-note"><span class="eyebrow">Latest note</span><p>@Selected.Note</p></div> } }
+    </GlassCard>
+</div>
+<ToastHost Title="@ToastTitle" Message="@Toast" Tone="@ToastTone" OnDismiss="() => Toast = null" />
+
+@code {
+    private List<Incident> Incidents { get; set; } = [];
+    private Incident? Selected { get; set; }
+    private string SeverityFilter { get; set; } = "All severities";
+    private string StatusFilter { get; set; } = "All states";
+    private string Note { get; set; } = string.Empty;
+    private string? Toast { get; set; }
+    private string ToastTitle { get; set; } = string.Empty;
+    private string ToastTone { get; set; } = "neutral";
+    private IEnumerable<Incident> Filtered => Incidents.Where(i => (SeverityFilter == "All severities" || i.Severity.ToString() == SeverityFilter) && (StatusFilter == "All states" || i.Status == StatusFilter));
+    protected override async Task OnInitializedAsync() { Incidents = (await IncidentService.GetAsync(DemoIds.Session)).ToList(); Selected = Incidents.FirstOrDefault(); Note = Selected?.Note ?? string.Empty; }
+    private async Task SaveNote() { if (Selected is null) return; try { Selected = await IncidentService.AddNoteAsync(Selected.Id, Note); await Reload(); Show("Note saved", "The incident audit activity now includes your note."); } catch (ArgumentException error) { Show("Note required", error.Message, "critical"); } }
+    private async Task Resolve() { if (Selected is null) return; Selected = await IncidentService.SetStatusAsync(Selected.Id, "Resolved"); await Reload(); Show("Incident resolved", "Session report totals were updated in local state."); }
+    private async Task Escalate() { if (Selected is null) return; Selected = await IncidentService.SetStatusAsync(Selected.Id, "Escalated"); await Reload(); Show("Incident escalated", "A simulated escalation audit event was recorded.", "attention"); }
+    private async Task Reload() { var id = Selected?.Id; Incidents = (await IncidentService.GetAsync(DemoIds.Session)).ToList(); Selected = Incidents.FirstOrDefault(i => i.Id == id); }
+    private static string Tone(IncidentSeverity severity) => severity switch { IncidentSeverity.Critical => "critical", IncidentSeverity.Attention => "warning", _ => "neutral" };
+    private void Show(string title, string body, string tone = "neutral") { ToastTitle = title; Toast = body; ToastTone = tone; }
+}
