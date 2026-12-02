@@ -1,33 +1,179 @@
 @page "/invigilator"
-@inject IDeviceService DeviceService
-@inject IIncidentService IncidentService
+@page "/admin/monitor"
+@using ExamShield.Web.Backend
+@implements IDisposable
+@inject ExamRepository Repo
+@inject DemoStore Store
 
-<PageTitle>Live hall monitor · ExamShield</PageTitle>
-<PageHeader Section="Invigilation" Title="Hall A · Live Monitor" Description="Supervise the Data Structures midterm using deterministic candidate, heartbeat and incident fixtures."><Actions><StatusBadge Tone="ready">Session running · demo</StatusBadge><a class="glass-button" href="/invigilator/report">Session report</a></Actions></PageHeader>
-<div class="session-ribbon"><div><span class="eyebrow">Official demo start</span><strong>10:00 PKT</strong></div><div><span class="eyebrow">Current demo time</span><strong>10:17:42 PKT</strong></div><div class="session-countdown"><span class="eyebrow">Time remaining</span><strong>00:42:18</strong></div><div><span class="eyebrow">Examination</span><strong>DS-MID-26</strong></div></div>
-<div class="stat-grid compact-stats"><StatTile Icon="♙" Value="40" Label="Assigned"/><StatTile Icon="✓" Value="28" Label="Checked in"/><StatTile Icon="◉" Value="26" Label="In progress"/><StatTile Icon="!" Value="2" Label="Attention" Tone="attention"/><StatTile Icon="×" Value="1" Label="Offline" Tone="critical"/></div>
-<div class="invigilator-grid">
-    <GlassCard Title="Candidate sessions" Eyebrow="Compact monitoring rows" Class="span-two">
-        <div class="filter-row workspace-filter"><div class="search-field"><span>⌕</span><input placeholder="Search candidate or PC" @bind="Search" @bind:event="oninput" /></div><select @bind="Filter"><option>All sessions</option><option>Attention</option><option>Offline</option></select></div>
-        <div class="session-table" role="list">@foreach (var device in VisibleDevices.Take(28)) { <button role="listitem" class="@(Selected?.Id == device.Id ? "selected" : null)" @onclick="() => Selected = device"><span class="profile-orb">@device.Code.Replace("PC-","")</span><span><strong>@device.CandidateName</strong><small>@device.Code · last save @(int.Parse(device.Code[^2..]) + 3)s ago</small></span><span class="progress-cell"><progress value="@(10 + int.Parse(device.Code[^2..]) % 25)" max="40"></progress><small>Q@(10 + int.Parse(device.Code[^2..]) % 25) / 40</small></span><StatusBadge Tone="@Tone(device.Status)">@device.Status</StatusBadge></button> }</div>
-    </GlassCard>
-    <div class="invigilator-side">
-        <GlassCard Title="Selected candidate" Eyebrow="Role-limited detail">
-            @if (Selected is null) { <div class="empty-state"><span class="stat-icon"><AppIcon Name="user" /></span><h3>Select a session</h3><p>Review progress and approved interventions.</p></div> }
-            else { <div class="candidate-detail"><div class="profile-orb">@Selected.Code.Replace("PC-","")</div><h3>@Selected.CandidateName</h3><p>@Selected.Code · @Selected.Status</p><div class="summary-list"><div><span>✓</span><strong>Checked in</strong><small>10:01 PKT</small></div><div><span>◷</span><strong>Last save</strong><small>12 seconds ago</small></div><div><span>▤</span><strong>Progress</strong><small>18 answered · 2 flagged</small></div></div><a class="glass-button button-wide" href="/invigilator/candidate">Open candidate detail</a></div> }
-        </GlassCard>
-        <GlassCard Title="Incident feed" Eyebrow="Latest simulated events"><div class="notification-list">@foreach (var incident in Incidents.Take(4)) { <a href="/invigilator/incidents"><span class="activity-mark tone-@SeverityTone(incident.Severity)"></span><span><strong>@incident.Type</strong><small>@incident.Summary</small></span><time>@incident.OccurredAt.ToString("HH:mm")</time></a> }</div></GlassCard>
+<PageTitle>Live monitor · ExamShield</PageTitle>
+<PageHeader Section="Invigilation" Title="@(Exam is null ? "Live Monitor" : $"{Exam.Code} · Live Monitor")" Description="Live view of every candidate sitting the test: progress, connection, time and recorded security events. Updates every few seconds.">
+    <Actions>
+        <select aria-label="Examination" value="@ExamId" @onchange="ChangeExam">
+            @foreach (var e in Exams) { <option value="@e.Id">@e.Code · @e.Title</option> }
+        </select>
+        <a class="glass-button" href="/candidate/" target="_blank" rel="noopener">Open candidate client ↗</a>
+    </Actions>
+</PageHeader>
+
+@if (Exam is not null)
+{
+    var now = Repo.NowMs;
+    var closes = Exam.StartsAtMs + Exam.DurationMinutes * 60_000L;
+    <div class="session-ribbon">
+        <div><span class="eyebrow">Opens</span><strong>@Local(Exam.StartsAtMs)</strong></div>
+        <div><span class="eyebrow">Closes</span><strong>@Local(closes)</strong></div>
+        <div class="session-countdown"><span class="eyebrow">@(now < Exam.StartsAtMs ? "Opens in" : now < closes ? "Time remaining" : "State")</span><strong>@(now < Exam.StartsAtMs ? Left(Exam.StartsAtMs - now) : now < closes ? Left(closes - now) : "Closed")</strong></div>
+        <div><span class="eyebrow">Test code</span><strong>@(Exam.AccessCode ?? "None")</strong></div>
     </div>
-</div>
+    <div class="stat-grid compact-stats">
+        <StatTile Icon="users" Value="@Rows.Count.ToString()" Label="Assigned" />
+        <StatTile Icon="time" Value="@Rows.Count(r => r.State == "Working").ToString()" Label="Working" Tone="ready" />
+        <StatTile Icon="check" Value="@Rows.Count(r => r.State is "Submitted" or "Auto-submitted").ToString()" Label="Submitted" />
+        <StatTile Icon="warning" Value="@Rows.Sum(r => r.OpenIncidents).ToString()" Label="Open events" Tone="attention" />
+        <StatTile Icon="lock" Value="@Rows.Count(r => r.State == "Locked").ToString()" Label="Locked · need approval" Tone="critical" />
+        <StatTile Icon="offline" Value="@Rows.Count(r => r.State == "Offline").ToString()" Label="Offline" Tone="critical" />
+    </div>
+    <div class="invigilator-grid">
+        <GlassCard Title="Candidates" Eyebrow="@($"{Visible.Count()} shown")" Class="span-two">
+            <div class="filter-row workspace-filter">
+                <div class="search-field"><span>⌕</span><input placeholder="Search number or name" @bind="Search" @bind:event="oninput" /></div>
+                <select @bind="Filter"><option>All</option><option>Working</option><option>Not started</option><option>Submitted</option><option>Locked</option><option>Offline</option><option>Events</option></select>
+            </div>
+            <div class="table-wrap">
+                <table class="glass-table">
+                    <thead><tr><th>Cand.</th><th>Name</th><th>State</th><th>Answered</th><th>Flagged</th><th>Last seen</th><th>Ends</th><th>Events</th></tr></thead>
+                    <tbody>
+                        @foreach (var r in Visible)
+                        {
+                            <tr @onclick="() => Select(r.CandidateId)" style="cursor:pointer;@(r.CandidateId == SelectedId ? "background:rgba(255,255,255,.06)" : "")">
+                                <td>@r.Number</td><td>@r.Name</td>
+                                <td><StatusBadge Tone="@Tone(r.State)">@r.State</StatusBadge></td>
+                                <td>@r.Answered / @r.Total</td><td>@r.Flagged</td>
+                                <td>@(r.LastSeenMs is { } s ? Ago(now - s) : "—")</td>
+                                <td>@Local(r.DeadlineMs)@(r.ExtraMinutes > 0 ? $" (+{r.ExtraMinutes})" : "")</td>
+                                <td>@(r.OpenIncidents > 0 ? r.OpenIncidents.ToString() : "—")</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        </GlassCard>
+        <div class="invigilator-side">
+            <GlassCard Title="@(Selected is null ? "Selected candidate" : $"{Selected.Number} · {Selected.Name}")" Eyebrow="Interventions">
+                @if (Selected is null) { <div class="empty-state"><h3>Select a candidate</h3><p>Send a message, give extra time, or submit or reopen their test.</p></div> }
+                else
+                {
+                    <div class="detail-grid">
+                        <div><span>State</span><strong>@Selected.State</strong></div>
+                        <div><span>Answered</span><strong>@Selected.Answered of @Selected.Total</strong></div>
+                        <div><span>Ends</span><strong>@Local(Selected.DeadlineMs)</strong></div>
+                        <div><span>Submitted</span><strong>@(Selected.SubmittedMs is { } sm ? Local(sm) : "—")</strong></div>
+                    </div>
+                    <div class="field-group" style="margin-top:14px"><label for="extra">Extra time (minutes)</label><input id="extra" type="number" min="0" max="600" @bind="Extra" /></div>
+                    <div class="action-stack">
+                        <GlassButton OnClick="SaveExtra">Set extra time</GlassButton>
+                        <GlassButton OnClick="() => MessageFor = Selected.CandidateId">Message this candidate</GlassButton>
+                        @if (Selected.AttemptId is { } lid && Selected.State == "Locked") { <GlassButton Variant="primary" OnClick="() => Approve(lid)">Allow to continue</GlassButton> }
+                        @if (Selected.AttemptId is { } aid && Selected.State is "Working" or "Offline" or "Locked") { <GlassButton OnClick="() => ConfirmSubmit = aid">Submit test for candidate</GlassButton> }
+                        @if (Selected.AttemptId is { } rid && Selected.State is "Submitted" or "Auto-submitted") { <GlassButton OnClick="() => Reopen(rid)">Reopen test</GlassButton> }
+                    </div>
+                    <h3 style="margin:18px 0 8px;font-size:.8rem">Event log</h3>
+                    <div class="notification-list">
+                        @foreach (var e in Events.Take(12)) { <div><span class="activity-mark tone-@SevTone(e.Severity)"></span><span><strong>@e.Type</strong><small>@e.Summary</small></span><time>@Local(e.AtMs, true)</time></div> }
+                        @if (Events.Count == 0) { <p style="font-size:.75rem">No events recorded.</p> }
+                    </div>
+                }
+            </GlassCard>
+            <GlassCard Title="Test controls" Eyebrow="Whole session">
+                <div class="action-stack">
+                    <GlassButton Variant="primary" OnClick="() => MessageFor = Guid.Empty">Message all candidates</GlassButton>
+                    <GlassButton OnClick="OpenNow">Open test now (@Exam.DurationMinutes min)</GlassButton>
+                    <GlassButton OnClick="() => ConfirmClose = true">Close test now</GlassButton>
+                </div>
+                <h3 style="margin:18px 0 8px;font-size:.8rem">Messages sent</h3>
+                <div class="notification-list">
+                    @foreach (var m in Messages.Take(6)) { <div><span class="activity-mark"></span><span><strong>@(m.CandidateId is null ? "All candidates" : Rows.FirstOrDefault(r => r.CandidateId == m.CandidateId)?.Number)</strong><small>@m.Body</small></span><time>@Local(m.AtMs, true)</time></div> }
+                </div>
+            </GlassCard>
+        </div>
+    </div>
+}
+
+<GlassModal Open="@(MessageFor is not null)" Title="@(MessageFor == Guid.Empty ? "Message all candidates" : "Message candidate")" Icon="♢" OnClose="() => MessageFor = null">
+    <ChildContent><div class="field-group"><label for="msg">Message shown in the candidate's test</label><textarea id="msg" @bind="MessageText" rows="4"></textarea></div></ChildContent>
+    <Actions><GlassButton OnClick="() => MessageFor = null">Cancel</GlassButton><GlassButton Variant="primary" OnClick="SendMessage">Send</GlassButton></Actions>
+</GlassModal>
+<GlassModal Open="@(ConfirmSubmit is not null)" Title="Submit this candidate's test?" Icon="!" OnClose="() => ConfirmSubmit = null">
+    <ChildContent><p>Their saved answers are submitted now and their test closes. You can reopen it afterwards if needed.</p></ChildContent>
+    <Actions><GlassButton OnClick="() => ConfirmSubmit = null">Cancel</GlassButton><GlassButton Variant="primary" OnClick="ForceSubmit">Submit test</GlassButton></Actions>
+</GlassModal>
+<GlassModal Open="ConfirmClose" Title="Close the test for everyone?" Icon="!" OnClose="() => ConfirmClose = false">
+    <ChildContent><p>The test closes now. Every candidate who is still working has their answers submitted automatically (candidates with extra time keep it).</p></ChildContent>
+    <Actions><GlassButton OnClick="() => ConfirmClose = false">Cancel</GlassButton><GlassButton Variant="primary" OnClick="CloseNow">Close test</GlassButton></Actions>
+</GlassModal>
+<ToastHost Title="@ToastTitle" Message="@Toast" OnDismiss="() => Toast = null" />
 
 @code {
-    private List<Device> Devices { get; set; } = [];
-    private List<Incident> Incidents { get; set; } = [];
-    private Device? Selected { get; set; }
-    private string Search { get; set; } = string.Empty;
-    private string Filter { get; set; } = "All sessions";
-    private IEnumerable<Device> VisibleDevices => Devices.Where(d => d.CandidateName is not null && (string.IsNullOrWhiteSpace(Search) || d.Code.Contains(Search,StringComparison.OrdinalIgnoreCase) || d.CandidateName.Contains(Search,StringComparison.OrdinalIgnoreCase)) && (Filter == "All sessions" || Filter == "Attention" && d.Status == DeviceStatus.Attention || Filter == "Offline" && d.Status == DeviceStatus.Offline));
-    protected override async Task OnInitializedAsync() { Devices = (await DeviceService.GetDevicesAsync(DemoIds.HallA)).ToList(); Incidents = (await IncidentService.GetAsync(DemoIds.Session)).ToList(); Selected = Devices.FirstOrDefault(d => d.CandidateName is not null); }
-    private static string Tone(DeviceStatus status) => status switch { DeviceStatus.Attention => "attention", DeviceStatus.Offline => "critical", _ => "ready" };
-    private static string SeverityTone(IncidentSeverity severity) => severity switch { IncidentSeverity.Critical => "critical", IncidentSeverity.Attention => "attention", _ => "neutral" };
+    private List<Exam> Exams { get; set; } = [];
+    private Guid ExamId { get; set; }
+    private ExamRow? Exam { get; set; }
+    private List<ExamRepository.MonitorRow> Rows { get; set; } = [];
+    private List<EventRow> Events { get; set; } = [];
+    private List<MessageRow> Messages { get; set; } = [];
+    private Guid? SelectedId { get; set; }
+    private ExamRepository.MonitorRow? Selected => Rows.FirstOrDefault(r => r.CandidateId == SelectedId);
+    private string Search { get; set; } = "";
+    private string Filter { get; set; } = "All";
+    private int Extra { get; set; }
+    private Guid? MessageFor { get; set; }
+    private string MessageText { get; set; } = "";
+    private Guid? ConfirmSubmit { get; set; }
+    private bool ConfirmClose { get; set; }
+    private string? Toast { get; set; }
+    private string ToastTitle { get; set; } = "";
+    private System.Threading.Timer? _timer;
+    private string Who => Store.CurrentUser?.DisplayName ?? "Invigilator";
+
+    private IEnumerable<ExamRepository.MonitorRow> Visible => Rows.Where(r =>
+        (string.IsNullOrWhiteSpace(Search) || r.Number.Contains(Search, StringComparison.OrdinalIgnoreCase) || r.Name.Contains(Search, StringComparison.OrdinalIgnoreCase)) &&
+        (Filter == "All" || Filter == "Events" && r.OpenIncidents > 0 || Filter == "Submitted" && r.State is "Submitted" or "Auto-submitted" || r.State == Filter));
+
+    protected override async Task OnInitializedAsync()
+    {
+        Exams = (await Repo.GetExamsAsync()).Where(e => e.Status is not (ExamStatus.Draft or ExamStatus.Cancelled)).ToList();
+        ExamId = Exams.FirstOrDefault(e => e.Status == ExamStatus.Running)?.Id ?? Exams.FirstOrDefault()?.Id ?? Guid.Empty;
+        await Reload();
+        _timer = new System.Threading.Timer(_ => InvokeAsync(async () => { await Reload(); StateHasChanged(); }), null, 3000, 3000);
+    }
+
+    private async Task Reload()
+    {
+        Exam = await Repo.GetExamRowAsync(ExamId);
+        Rows = await Repo.GetMonitorAsync(ExamId);
+        Messages = await Repo.GetMessagesAsync(ExamId);
+        Events = SelectedId is { } id ? await Repo.GetEventsAsync(ExamId, id) : [];
+    }
+
+    private async Task ChangeExam(ChangeEventArgs e) { ExamId = Guid.Parse((string)e.Value!); SelectedId = null; await Reload(); }
+    private async Task Select(Guid id) { SelectedId = id; Extra = Rows.First(r => r.CandidateId == id).ExtraMinutes; await Reload(); }
+    private async Task SaveExtra() { if (Selected is null) return; await Repo.SetExtraTimeAsync(ExamId, Selected.CandidateId, Extra, Who); await Reload(); Show("Extra time saved", $"{Selected.Number} now ends at {Local(Selected.DeadlineMs)}."); }
+    private async Task SendMessage()
+    {
+        try { await Repo.SendMessageAsync(ExamId, MessageFor == Guid.Empty ? null : MessageFor, MessageText, Who); }
+        catch (ArgumentException ex) { Show("Message not sent", ex.Message); return; }
+        MessageFor = null; MessageText = ""; await Reload(); Show("Message sent", "It appears on the candidates' screens within ten seconds.");
+    }
+    private async Task ForceSubmit() { var id = ConfirmSubmit!.Value; ConfirmSubmit = null; var r = await Repo.SubmitAsync(id, automatic: false, by: Who); await Reload(); Show("Test submitted", $"Receipt {r.ReceiptCode}."); }
+    private async Task Approve(Guid attemptId) { await Repo.ApproveContinueAsync(attemptId, Who); await Reload(); Show("Candidate allowed to continue", "They can open the test again from their next sign-in."); }
+    private async Task Reopen(Guid attemptId) { await Repo.ReopenAsync(attemptId, Who); await Reload(); Show("Test reopened", "The candidate can continue until their end time."); }
+    private async Task OpenNow() { await Repo.OpenNowAsync(ExamId); await Reload(); Show("Test opened", $"Candidates can start now. It closes at {Local(Exam!.StartsAtMs + Exam.DurationMinutes * 60_000L)}."); }
+    private async Task CloseNow() { ConfirmClose = false; await Repo.CloseNowAsync(ExamId); await Repo.AutoSubmitDueAsync(); await Reload(); Show("Test closed", "Working candidates without extra time were submitted."); }
+    private void Show(string t, string m) { ToastTitle = t; Toast = m; }
+
+    private static string Local(long ms, bool seconds = false) => DateTimeOffset.FromUnixTimeMilliseconds(ms).ToOffset(TimeSpan.FromHours(5)).ToString(seconds ? "HH:mm:ss" : "HH:mm") + (seconds ? "" : " PKT");
+    private static string Left(long ms) { var t = TimeSpan.FromMilliseconds(Math.Max(0, ms)); return $"{(int)t.TotalHours:00}:{t.Minutes:00}:{t.Seconds:00}"; }
+    private static string Ago(long ms) => ms < 5000 ? "now" : ms < 60_000 ? $"{ms / 1000}s ago" : $"{ms / 60_000} min ago";
+    private static string Tone(string s) => s switch { "Working" => "ready", "Offline" or "Locked" => "critical", "Not started" or "Absent" => "neutral", _ => "attention" };
+    private static string SevTone(int s) => s switch { 2 => "critical", 1 => "attention", _ => "neutral" };
+    public void Dispose() => _timer?.Dispose();
 }

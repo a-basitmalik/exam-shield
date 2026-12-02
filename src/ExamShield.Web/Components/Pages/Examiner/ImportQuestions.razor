@@ -1,0 +1,138 @@
+@page "/examiner/import"
+@using ExamShield.Web.Backend
+@inject ExamRepository Repo
+
+<PageTitle>Import questions · ExamShield</PageTitle>
+<PageHeader Section="Examiner / Question Bank" Title="Import Questions" Description="Upload a Word (.docx), PDF or text file written in the ExamShield question format. Check the preview, then add the questions to the bank or straight into a test.">
+    <Actions>
+        <a class="glass-button" href="/templates/examshield-question-template.docx" download>Word template</a>
+        <a class="glass-button" href="/templates/examshield-question-template.pdf" download>PDF template</a>
+    </Actions>
+</PageHeader>
+
+<div class="workspace-split">
+    <GlassCard Title="1 · Upload the file" Eyebrow=".docx · .pdf · .txt · up to 10 MB" Class="span-two">
+        <div class="settings-grid">
+            <div class="field-group"><label for="file">Question file</label><InputFile id="file" OnChange="Upload" accept=".docx,.pdf,.txt" /></div>
+            <div class="field-group"><label for="subject">Subject for these questions</label><input id="subject" @bind="Subject" /></div>
+        </div>
+        @if (Busy) { <p>Reading the file…</p> }
+        @foreach (var e in FileErrors) { <div class="form-error" role="alert">@e</div> }
+        @if (Parsed is not null)
+        {
+            <p style="margin:6px 0 12px">@FileName: <strong>@Parsed.Valid</strong> question(s) ready · <strong>@(Parsed.Items.Count - Parsed.Valid)</strong> with problems</p>
+            <div class="table-wrap">
+                <table class="glass-table">
+                    <thead><tr><th>#</th><th>Type</th><th>Marks</th><th>Question</th><th>Answer key</th><th>Status</th></tr></thead>
+                    <tbody>
+                        @foreach (var item in Parsed.Items)
+                        {
+                            <tr>
+                                <td>@item.Number</td>
+                                <td>@(item.Question?.Type.ToString() ?? "—")</td>
+                                <td>@(item.Question?.Marks.ToString() ?? "—")</td>
+                                <td style="max-width:420px;white-space:pre-wrap">@Short(item.Preview)@if (item.Question is { Options.Count: > 0 } q) { <small style="display:block;color:var(--muted)">@string.Join(" · ", q.Options.Select((o, i) => $"{(char)('A' + i)}) {o.Text}"))</small> }</td>
+                                <td>@Key(item.Question)</td>
+                                <td>@if (item.Question is not null) { <StatusBadge Tone="ready">Ready</StatusBadge> } else { <StatusBadge Tone="critical">Fix</StatusBadge><small style="display:block;color:#dc8586">@string.Join(" ", item.Errors)</small> }</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+    </GlassCard>
+    <GlassCard Title="2 · Add them" Eyebrow="Only questions marked Ready are added">
+        <div class="field-group">
+            <label for="target">Add to</label>
+            <select id="target" @bind="Target">
+                <option value="">Question bank only</option>
+                @foreach (var e in Exams) { <option value="@e.Id">Bank + test @e.Code · @e.Title</option> }
+            </select>
+        </div>
+        <GlassButton Variant="primary" Disabled="@(Parsed is null || Parsed.Valid == 0 || Busy)" Busy="Busy" OnClick="Import">Import @(Parsed?.Valid ?? 0) question(s)</GlassButton>
+        @if (Done is not null) { <p style="margin-top:12px">@Done</p> }
+        <h3 style="margin:22px 0 8px;font-size:.85rem">File format</h3>
+        <pre style="white-space:pre-wrap;font-size:.72rem;line-height:1.5;color:var(--muted)">Q1 [MCQ] (2 marks) Which structure is FIFO?
+A) Stack
+*B) Queue
+C) Tree
+Explanation: optional mark scheme
+
+Q2 [MULTI] (3 marks) Pick all linear structures.
+*A) Array
+*B) Linked list
+C) Graph
+
+Q3 [TF] (1 mark) A BST is always balanced.
+Answer: False
+
+Q4 [NUMERIC] (2 marks) 2 to the power 4?
+Answer: 16
+Tolerance: 0
+
+Q5 [SHORT] (2 marks) Structure used for recursion?
+Answer: stack; call stack
+
+Q6 [ESSAY] (10 marks) Compare lists and matrices.</pre>
+        <p style="font-size:.72rem;color:var(--muted)">Mark the right option with a star, or make it <b>bold</b> in Word, or write Answer: B. A [SHORT] question without Answer: is marked by hand.</p>
+    </GlassCard>
+</div>
+
+@code {
+    private string Subject { get; set; } = "General";
+    private string? FileName { get; set; }
+    private QuestionImporter.Result? Parsed { get; set; }
+    private List<string> FileErrors { get; set; } = [];
+    private List<Exam> Exams { get; set; } = [];
+    private string Target { get; set; } = "";
+    private bool Busy { get; set; }
+    private string? Done { get; set; }
+
+    protected override async Task OnInitializedAsync()
+    {
+        var all = await Repo.GetExamsAsync();
+        Exams = [];
+        foreach (var e in all.Where(e => e.Status is not (ExamStatus.Completed or ExamStatus.Released or ExamStatus.Cancelled)))
+            if ((await Repo.GetResultsAsync(e.Id)).Count == 0) Exams.Add(e);           // tests nobody has started yet
+    }
+
+    private async Task Upload(InputFileChangeEventArgs e)
+    {
+        Busy = true; Done = null; Parsed = null; FileErrors = [];
+        try
+        {
+            FileName = e.File.Name;
+            await using var stream = e.File.OpenReadStream(10 * 1024 * 1024);
+            Parsed = await QuestionImporter.ReadAsync(stream, e.File.Name, string.IsNullOrWhiteSpace(Subject) ? "General" : Subject.Trim());
+            FileErrors = Parsed.FileErrors.ToList();
+        }
+        catch (IOException) { FileErrors = ["The file is larger than 10 MB."]; }
+        Busy = false;
+    }
+
+    private async Task Import()
+    {
+        if (Parsed is null) return;
+        Busy = true;
+        try
+        {
+            var questions = Parsed.Items.Where(i => i.Question is not null).Select(i => i.Question!).ToList();
+            Guid? exam = Guid.TryParse(Target, out var id) ? id : null;
+            var n = await Repo.ImportQuestionsAsync(questions, exam);
+            Done = exam is null ? $"{n} question(s) added to the question bank." : $"{n} question(s) added to the bank and to {Exams.First(x => x.Id == id).Code}.";
+            Parsed = null;
+        }
+        catch (InvalidOperationException ex) { Done = ex.Message; }
+        catch (ArgumentException ex) { Done = "Not imported: " + ex.Message; }
+        Busy = false;
+    }
+
+    private static string Short(string s) => s.Length > 220 ? s[..220] + "…" : s;
+    private static string Key(Question? q) => q is null ? "—" : q.Type switch
+    {
+        QuestionType.SingleChoice or QuestionType.MultipleChoice or QuestionType.TrueFalse => string.Join(", ", q.Options.Where(o => o.IsCorrect).Select(o => o.Text)),
+        QuestionType.Numeric => string.Join(" or ", q.AcceptedAnswers ?? []) + (q.Tolerance is > 0 ? $" ± {q.Tolerance}" : ""),
+        QuestionType.ShortAnswer => q.AcceptedAnswers is { Count: > 0 } a ? string.Join(" / ", a) : "Marked by hand",
+        _ => "Marked by hand",
+    };
+}

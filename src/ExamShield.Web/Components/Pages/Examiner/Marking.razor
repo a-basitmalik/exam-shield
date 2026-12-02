@@ -1,0 +1,265 @@
+@page "/examiner/marking"
+@using ExamShield.Web.Backend
+@using System.Globalization
+@inject ExamRepository Repo
+
+<PageTitle>Marking · ExamShield</PageTitle>
+
+<div class="mk">
+    <header class="mk-top">
+        <div class="mk-crumb">
+            <strong>@(Grid?.Title ?? "Marking")@(Row is null ? "" : $" / {Row.Number} / {Q?.Number}")</strong>
+            <small>@(Grid?.Code) · Marking workspace</small>
+        </div>
+        <div class="mk-status">
+            <span>Marking in progress</span>
+            <small>@Done of @(Grid?.ManualTotal ?? 0) manual answers marked · @Percent% completed</small>
+        </div>
+        <select class="mk-select" aria-label="Test" value="@ExamId" @onchange="ChangeExam">
+            @foreach (var e in Exams) { <option value="@e.Id">@e.Code · @e.Title</option> }
+        </select>
+    </header>
+
+    @if (Grid is null || Grid.Rows.Count == 0 || Q is null || Row is null)
+    {
+        <div class="mk-empty"><h2>Nothing to mark yet</h2><p>Submitted tests appear here. Candidates who are still writing are not shown.</p></div>
+    }
+    else
+    {
+        <div class="mk-body">
+            <section class="mk-main">
+                <nav class="mk-tabs" role="tablist">
+                    <button role="tab" aria-selected="@(Tab == "response" ? "true" : "false")" @onclick="@(() => Tab = "response")">@Row.Number / @Q.Number</button>
+                    <button role="tab" aria-selected="@(Tab == "question" ? "true" : "false")" @onclick="@(() => Tab = "question")">Question</button>
+                    @if (IsText) { <button role="tab" aria-selected="@(Tab == "originality" ? "true" : "false")" @onclick="OpenOriginality">Originality Index</button> }
+                </nav>
+                <div class="mk-pane">
+                    @if (Tab == "response" && Item is not null)
+                    {
+                        <div class="mk-card">
+                            <div class="mk-card-head"><strong>Candidate @Row.Number</strong><span>@Row.Name · @StatusText(Row.Status)</span></div>
+                            @if (Item.Options.Count > 0)
+                            {
+                                <ul class="mk-options">
+                                    @foreach (var o in Item.Options)
+                                    {
+                                        var chosen = Item.Selected.Contains(o.Id);
+                                        <li class="@(chosen ? "chosen" : null) @(o.IsCorrect ? "correct" : null)"><span class="box">@(chosen ? "●" : "○")</span>@o.Text @if (o.IsCorrect) { <em>correct</em> }</li>
+                                    }
+                                </ul>
+                                @if (Item.Selected.Count == 0) { <p class="mk-muted">No answer given.</p> }
+                            }
+                            else
+                            {
+                                var text = ExamRepository.PlainText(Item.Text);
+                                @if (string.IsNullOrWhiteSpace(text)) { <p class="mk-muted">No answer given.</p> }
+                                else { <div class="mk-answer">@text</div><p class="mk-muted">@WordCount(Item.Text) words</p> }
+                                @if (Item.Accepted.Count > 0) { <p class="mk-muted">Accepted answers: @string.Join(", ", Item.Accepted)</p> }
+                            }
+                        </div>
+                    }
+                    else if (Tab == "question" && Item is not null)
+                    {
+                        <div class="mk-card">
+                            <div class="mk-card-head"><strong>Question @Q.Number</strong><span>@TypeName(Q.Type) · @Q.Marks points</span></div>
+                            <p class="mk-stem">@Item.Stem</p>
+                            @foreach (var o in Item.Options) { <div class="mk-opt @(o.IsCorrect ? "correct" : null)">@o.Text @if (o.IsCorrect) { <em>correct</em> }</div> }
+                        </div>
+                    }
+                    else if (Tab == "originality")
+                    {
+                        <div class="mk-orig">
+                            <div class="mk-card mk-orig-text">
+                                <div class="mk-card-head"><strong>Originality Index</strong><span>Compared with @(Orig?.Compared ?? 0) other answers to this question</span></div>
+                                @if (Orig is null) { <p class="mk-muted">Checking…</p> }
+                                else if (Orig.Words < ExamRepository.ShingleWords) { <p class="mk-muted">The answer is too short to check.</p> }
+                                else
+                                {
+                                    <div class="mk-answer">
+                                        @{ var pos = 0; }
+                                        @foreach (var sp in Orig.Spans)
+                                        {
+                                            @Orig.Text[pos..sp.Start]
+                                            <mark class="src-@(sp.Source % 6)" title="@Orig.Sources.First(s => s.Index == sp.Source).Label">@Orig.Text[sp.Start..sp.End]</mark>
+                                            pos = sp.End;
+                                        }
+                                        @Orig.Text[pos..]
+                                    </div>
+                                    <div class="mk-legend"><span class="exact">Matching text</span><span>Highlighted text also appears in another candidate's answer</span></div>
+                                }
+                            </div>
+                            <div class="mk-card mk-orig-side">
+                                <div class="mk-card-head"><strong>Similarity analyses</strong><span>Share of this answer found in other answers</span></div>
+                                @if (Orig is not null)
+                                {
+                                    <div class="mk-total"><span>Overall similarity</span><b class="@(Orig.Percent >= 40 ? "hi" : Orig.Percent >= 15 ? "mid" : "lo")">@Orig.Percent.ToString("0.#")%</b></div>
+                                    <div class="mk-bar"><i style="width:@Orig.Percent.ToString(CultureInfo.InvariantCulture)%"></i></div>
+                                    <h4>Matching sources</h4>
+                                    @if (Orig.Sources.Count == 0) { <p class="mk-muted">No matches with other candidates.</p> }
+                                    @foreach (var s in Orig.Sources)
+                                    {
+                                        <div class="mk-src"><span class="dot src-@(s.Index % 6)"></span><span>@s.Label</span><b>@s.Percent.ToString("0.#")%</b></div>
+                                    }
+                                    <p class="mk-muted" style="margin-top:14px">Matches are runs of @ExamRepository.ShingleWords or more identical words. Internet sources are not checked.</p>
+                                }
+                            </div>
+                        </div>
+                    }
+                </div>
+            </section>
+
+            <aside class="mk-side">
+                <div class="mk-side-head"><strong>@Q.Number · @TypeName(Q.Type)</strong></div>
+                <div class="mk-grade">
+                    <label for="grade">Grade</label>
+                    @if (Q.AutoMarked)
+                    {
+                        <div class="mk-auto"><b>@(Item?.Awarded?.ToString("0.#") ?? "0")</b> / @Q.Marks<small>Marked automatically</small></div>
+                    }
+                    else
+                    {
+                        <div class="mk-grade-row"><input id="grade" type="number" min="0" max="@Q.Marks" step="0.5" @bind="Grade" @bind:event="oninput" /><span>/ @Q.Marks</span></div>
+                        <label for="comment">Comment to candidate (optional)</label>
+                        <textarea id="comment" rows="3" @bind="Comment"></textarea>
+                        @if (Error is not null) { <p class="mk-error">@Error</p> }
+                        <div class="mk-actions">
+                            <button class="mk-btn" @onclick="() => Save(false)">Save</button>
+                            <button class="mk-btn primary" @onclick="() => Save(true)">Save and next</button>
+                        </div>
+                        @if (Saved is not null) { <p class="mk-ok">@Saved</p> }
+                    }
+                </div>
+                <div class="mk-scheme">
+                    <h4>Mark scheme</h4>
+                    @if (!string.IsNullOrWhiteSpace(Item?.Explanation)) { <p>@Item!.Explanation</p> }
+                    else { <p class="mk-muted">No mark scheme for this question. Add one as the explanation in the question editor.</p> }
+                </div>
+                <div class="mk-mini">
+                    <h4>This candidate</h4>
+                    <div class="mk-cells">
+                        @foreach (var gq in Grid.Questions)
+                        {
+                            var c = Row.Cells[gq.Id];
+                            <button class="@(gq.Id == QuestionId ? "on" : null) @(c.Awarded is null ? "todo" : null)" title="Question @gq.Number" @onclick="() => GoQuestion(gq.Id)">@gq.Number</button>
+                        }
+                    </div>
+                    <p class="mk-muted">Score @RowScore(Row).ToString("0.#") / @Grid.Questions.Sum(q => q.Marks)</p>
+                </div>
+            </aside>
+        </div>
+
+        <footer class="mk-bottom">
+            <label>Auto navigation
+                <select @bind="AutoNav"><option value="off">Off</option><option value="candidate">Next candidate</option><option value="question">Next question</option></select>
+            </label>
+            <select @bind="CandFilter" aria-label="Candidate filter"><option value="all">All candidates</option><option value="todo">Needs marking</option></select>
+            <select aria-label="Candidate" value="@AttemptId" @onchange="PickCandidate">
+                @foreach (var r in Candidates) { <option value="@r.AttemptId">@r.Number · @r.Name</option> }
+            </select>
+            <span class="mk-nav"><button aria-label="Previous candidate" @onclick="() => StepCandidate(-1)">‹</button><button aria-label="Next candidate" @onclick="() => StepCandidate(1)">›</button></span>
+            <select @bind="QFilter" aria-label="Question filter"><option value="all">All questions</option><option value="manual">Manually marked</option></select>
+            <select aria-label="Question" value="@QuestionId" @onchange="PickQuestion">
+                @foreach (var q in QuestionsShown) { <option value="@q.Id">Question @q.Number · @TypeName(q.Type)</option> }
+            </select>
+            <span class="mk-nav"><button aria-label="Previous question" @onclick="() => StepQuestion(-1)">‹</button><button aria-label="Next question" @onclick="() => StepQuestion(1)">›</button></span>
+        </footer>
+    }
+</div>
+
+@code {
+    private List<Exam> Exams { get; set; } = [];
+    private Guid ExamId { get; set; }
+    private ExamRepository.MarkingGrid? Grid { get; set; }
+    private ExamRepository.MarkingSheet? Sheet { get; set; }
+    private ExamRepository.OriginalityReport? Orig { get; set; }
+    private Guid AttemptId { get; set; }
+    private Guid QuestionId { get; set; }
+    private string Tab { get; set; } = "response";
+    private string AutoNav { get; set; } = "candidate";
+    private string CandFilter { get; set; } = "all";
+    private string QFilter { get; set; } = "all";
+    private double? Grade { get; set; }
+    private string Comment { get; set; } = "";
+    private string? Error { get; set; }
+    private string? Saved { get; set; }
+
+    private ExamRepository.GridRow? Row => Grid?.Rows.FirstOrDefault(r => r.AttemptId == AttemptId);
+    private ExamRepository.GridQuestion? Q => Grid?.Questions.FirstOrDefault(q => q.Id == QuestionId);
+    private ExamRepository.MarkingItem? Item => Sheet?.Items.FirstOrDefault(i => i.QuestionId == QuestionId);
+    private bool IsText => Q is { Type: "Essay" or "ShortAnswer" };
+    private IEnumerable<ExamRepository.GridRow> Candidates => Grid is null ? [] : Grid.Rows.Where(r => CandFilter == "all" || r.AttemptId == AttemptId || Grid.Questions.Any(q => !q.AutoMarked && r.Cells[q.Id].Awarded is null));
+    private IEnumerable<ExamRepository.GridQuestion> QuestionsShown => Grid is null ? [] : Grid.Questions.Where(q => QFilter == "all" || !q.AutoMarked || q.Id == QuestionId);
+    private int Done => Grid is null ? 0 : Grid.ManualTotal - Grid.ToMark;
+    private int Percent => Grid is null || Grid.ManualTotal == 0 ? 100 : (int)Math.Round(100.0 * Done / Grid.ManualTotal);
+
+    protected override async Task OnInitializedAsync()
+    {
+        Exams = (await Repo.GetExamsAsync()).Where(e => e.Status != ExamStatus.Draft).ToList();
+        ExamId = Exams.FirstOrDefault(e => e.Status is ExamStatus.Running or ExamStatus.Completed)?.Id ?? Exams.FirstOrDefault()?.Id ?? Guid.Empty;
+        await LoadExam();
+    }
+
+    private async Task LoadExam()
+    {
+        Grid = await Repo.GetMarkingGridAsync(ExamId);
+        var first = Grid?.Rows.FirstOrDefault(r => Grid.Questions.Any(q => !q.AutoMarked && r.Cells[q.Id].Awarded is null)) ?? Grid?.Rows.FirstOrDefault();
+        AttemptId = first?.AttemptId ?? Guid.Empty;
+        QuestionId = Grid?.Questions.FirstOrDefault(q => !q.AutoMarked && first is not null && first.Cells[q.Id].Awarded is null)?.Id ?? Grid?.Questions.FirstOrDefault()?.Id ?? Guid.Empty;
+        await LoadSheet();
+    }
+
+    private async Task LoadSheet()
+    {
+        Sheet = AttemptId == Guid.Empty ? null : await Repo.GetMarkingSheetAsync(AttemptId);
+        SyncFields();
+    }
+
+    private void SyncFields()
+    {
+        Grade = Item?.Awarded; Comment = Item?.Note ?? ""; Error = null; Saved = null; Orig = null;
+        if (Tab == "originality" && !IsText) Tab = "response";
+        if (Tab == "originality") _ = LoadOriginality();
+    }
+
+    private async Task LoadOriginality() { Orig = await Repo.GetOriginalityAsync(AttemptId, QuestionId); await InvokeAsync(StateHasChanged); }
+    private async Task OpenOriginality() { Tab = "originality"; Orig = null; await LoadOriginality(); }
+    private async Task ChangeExam(ChangeEventArgs e) { ExamId = Guid.Parse((string)e.Value!); Tab = "response"; await LoadExam(); }
+    private async Task PickCandidate(ChangeEventArgs e) { AttemptId = Guid.Parse((string)e.Value!); await LoadSheet(); }
+    private void PickQuestion(ChangeEventArgs e) { QuestionId = Guid.Parse((string)e.Value!); SyncFields(); }
+    private void GoQuestion(Guid id) { QuestionId = id; SyncFields(); }
+
+    private async Task StepCandidate(int dir)
+    {
+        var list = Candidates.ToList(); var i = list.FindIndex(r => r.AttemptId == AttemptId);
+        if (i + dir < 0 || i + dir >= list.Count) return;
+        AttemptId = list[i + dir].AttemptId; await LoadSheet();
+    }
+    private void StepQuestion(int dir)
+    {
+        var list = QuestionsShown.ToList(); var i = list.FindIndex(q => q.Id == QuestionId);
+        if (i + dir < 0 || i + dir >= list.Count) return;
+        QuestionId = list[i + dir].Id; SyncFields();
+    }
+
+    private async Task Save(bool next)
+    {
+        if (Q is null || Grade is null || Grade < 0 || Grade > Q.Marks) { Error = $"Enter a grade from 0 to {Q?.Marks}."; return; }
+        var number = Q.Number; var cand = Row?.Number;
+        await Repo.SetMarkAsync(AttemptId, QuestionId, Grade.Value, Comment);
+        var keepQ = QuestionId; var keepA = AttemptId;
+        Grid = await Repo.GetMarkingGridAsync(ExamId);
+        AttemptId = keepA; QuestionId = keepQ;
+        if (next)
+        {
+            if (AutoNav == "question") StepQuestion(1);
+            else if (AutoNav == "candidate") { await StepCandidate(1); return; }
+        }
+        await LoadSheet();
+        Saved = $"Saved: candidate {cand}, question {number}.";
+    }
+
+    private static double RowScore(ExamRepository.GridRow r) => r.Cells.Values.Sum(c => c.Awarded ?? 0);
+    private static string StatusText(string s) => s switch { "autosubmitted" => "submitted automatically", "submitted" => "submitted", _ => s };
+    private static string TypeName(string t) => t switch { "SingleChoice" => "Multiple choice", "MultipleChoice" => "Multiple response", "TrueFalse" => "True / false", "ShortAnswer" => "Text entry", "Numeric" => "Numeric", "Essay" => "Essay", _ => t };
+    private static int WordCount(string? html) => ExamRepository.PlainText(html).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
+}

@@ -10,6 +10,7 @@
     <Project Path="src/ExamShield.Student.Wpf/ExamShield.Student.Wpf.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/ExamShield.Backend.Tests/ExamShield.Backend.Tests.csproj" />
     <Project Path="tests/ExamShield.DeviceAgent.Tests/ExamShield.DeviceAgent.Tests.csproj" />
     <Project Path="tests/ExamShield.LocalPilot.Tests/ExamShield.LocalPilot.Tests.csproj" />
     <Project Path="tests/ExamShield.Provisioning.Tests/ExamShield.Provisioning.Tests.csproj" />

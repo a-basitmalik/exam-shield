@@ -3,7 +3,7 @@ namespace ExamShield.Contracts;
 public enum Role { SuperAdmin, Examiner, Invigilator, Student }
 public enum DeviceStatus { Ready, Attention, Offline, Prepared, Locked, Running, Released }
 public enum ExamStatus { Draft, Scheduled, Prepared, Ready, Running, Completed, Released, Cancelled }
-public enum QuestionType { SingleChoice, MultipleChoice, TrueFalse, ShortAnswer, Essay }
+public enum QuestionType { SingleChoice, MultipleChoice, TrueFalse, ShortAnswer, Essay, Numeric }
 public enum AttemptStatus { NotStarted, Waiting, InProgress, Review, Submitted, AutoSubmitted, SyncPending }
 public enum AnswerSaveState { Unsaved, SavedLocally, SyncPending, MockServerConfirmed, Failed }
 public enum IncidentSeverity { Information, Attention, Critical }
@@ -62,7 +62,9 @@ public sealed record Question(
     string Difficulty,
     IReadOnlyList<QuestionOption> Options,
     string? Explanation = null,
-    bool IsArchived = false);
+    bool IsArchived = false,
+    IReadOnlyList<string>? AcceptedAnswers = null,
+    decimal? Tolerance = null);
 
 public sealed record ExamQuestion(Guid ExamId, Guid QuestionId, int Order, int Marks);
 public sealed record CandidateAssignment(Guid ExamId, Guid CandidateId, Guid? DeviceId, Guid HallId, bool IsCheckedIn = false);

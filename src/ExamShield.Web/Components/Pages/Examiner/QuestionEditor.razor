@@ -5,7 +5,7 @@
 <PageHeader Section="Examiner / Question Bank" Title="Question Editor" Description="Create auto-markable or written-response items with validation and a live candidate preview."><Actions><a class="glass-button" href="/examiner/questions">Cancel</a><GlassButton Variant="primary" OnClick="Save">Save question</GlassButton></Actions></PageHeader>
 <div class="workspace-split editor-layout">
     <GlassCard Title="Question details" Eyebrow="Required fields" Class="span-two">
-        <div class="settings-grid"><div class="field-group"><label for="type">Question type</label><select id="type" @bind="Type"><option value="@QuestionType.SingleChoice">Single answer MCQ</option><option value="@QuestionType.MultipleChoice">Multiple select</option><option value="@QuestionType.TrueFalse">True / False</option><option value="@QuestionType.ShortAnswer">Short answer</option><option value="@QuestionType.Essay">Essay</option></select></div><div class="field-group"><label for="marks">Marks</label><input id="marks" type="number" min="1" max="100" @bind="Marks" /></div><div class="field-group"><label for="subject">Subject</label><input id="subject" @bind="Subject" /></div><div class="field-group"><label for="topic">Topic</label><input id="topic" @bind="Topic" /></div></div>
+        <div class="settings-grid"><div class="field-group"><label for="type">Question type</label><select id="type" @bind="Type"><option value="@QuestionType.SingleChoice">Single answer MCQ</option><option value="@QuestionType.MultipleChoice">Multiple select</option><option value="@QuestionType.TrueFalse">True / False</option><option value="@QuestionType.ShortAnswer">Short answer</option><option value="@QuestionType.Essay">Essay</option><option value="@QuestionType.Numeric">Numeric</option></select></div><div class="field-group"><label for="marks">Marks</label><input id="marks" type="number" min="1" max="100" @bind="Marks" /></div><div class="field-group"><label for="subject">Subject</label><input id="subject" @bind="Subject" /></div><div class="field-group"><label for="topic">Topic</label><input id="topic" @bind="Topic" /></div></div>
         <div class="field-group"><label for="stem">Question text</label><textarea id="stem" @bind="Stem" placeholder="Enter a clear question prompt"></textarea></div>
         @if (IsChoice)
         {
@@ -16,6 +16,11 @@
                 <div class="option-edit-row"><input type="@(Type == QuestionType.MultipleChoice ? "checkbox" : "radio")" name="correct-option" checked="@Options[optionIndex].Correct" @onchange="args => SetCorrect(optionIndex, (bool?)args.Value == true)" aria-label="Correct answer" /><span class="option-letter">@((char)('A' + index))</span><input @bind="Options[optionIndex].Text" aria-label="Option @(index + 1) text" /><button class="icon-button" type="button" disabled="@(Options.Count <= 2)" aria-label="Remove option" @onclick="() => RemoveOption(optionIndex)">×</button></div>
             }
             </div>
+        }
+        @if (Type is QuestionType.ShortAnswer or QuestionType.Numeric)
+        {
+            <div class="settings-grid"><div class="field-group"><label for="accepted">@(Type == QuestionType.Numeric ? "Correct value(s)" : "Accepted answers (optional)")</label><input id="accepted" @bind="Accepted" placeholder="@(Type == QuestionType.Numeric ? "e.g. 15" : "Separate with ; — leave empty to mark by hand")" /></div>
+            @if (Type == QuestionType.Numeric) { <div class="field-group"><label for="tol">Tolerance (±)</label><input id="tol" type="number" step="any" min="0" @bind="Tolerance" /></div> }</div>
         }
         <div class="field-group"><label for="explanation">Explanation (optional)</label><textarea id="explanation" @bind="Explanation" placeholder="Shown during review or marking"></textarea></div>
         @if (!string.IsNullOrWhiteSpace(Error)) { <div class="form-error" role="alert">@Error</div> }
@@ -31,6 +36,8 @@
     private string Topic { get; set; } = "Queues";
     private string Stem { get; set; } = string.Empty;
     private string Explanation { get; set; } = string.Empty;
+    private string Accepted { get; set; } = string.Empty;
+    private decimal Tolerance { get; set; }
     private List<EditableOption> Options { get; } = [new("",true), new("",false), new("",false), new("",false)];
     private string? Error { get; set; }
     private string? Toast { get; set; }
@@ -44,8 +51,9 @@
         try
         {
             var options = IsChoice ? Options.Select((item,index) => new QuestionOption(Guid.NewGuid(), item.Text, item.Correct, index + 1)).ToArray() : [];
-            var question = new Question(Guid.NewGuid(), Stem, Type, Marks, Subject, Topic, "Intermediate", options, Explanation);
-            await Bank.SaveAsync(question); Toast = $"{Type} item added to {Topic}."; Stem = string.Empty; Explanation = string.Empty;
+            var accepted = Type is QuestionType.ShortAnswer or QuestionType.Numeric ? Accepted.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) : [];
+            var question = new Question(Guid.NewGuid(), Stem, Type, Marks, Subject, Topic, "Intermediate", options, Explanation, false, accepted, Type == QuestionType.Numeric ? Tolerance : null);
+            await Bank.SaveAsync(question); Toast = $"{Type} item added to {Topic}."; Stem = string.Empty; Explanation = string.Empty; Accepted = string.Empty;
         }
         catch (ArgumentException exception) { Error = exception.Message; }
     }

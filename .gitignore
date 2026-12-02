@@ -19,3 +19,5 @@ secrets.json
 appsettings.*.local.json
 docs/phase2/manual-tests.json
 *.utm
+App_Data/
+clients/macos/build/

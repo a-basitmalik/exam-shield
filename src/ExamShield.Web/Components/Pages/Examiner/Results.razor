@@ -1,0 +1,143 @@
+@page "/examiner/results"
+@using ExamShield.Web.Backend
+@using System.Globalization
+@using Microsoft.JSInterop
+@implements IDisposable
+@inject ExamRepository Repo
+@inject Microsoft.JSInterop.IJSRuntime JS
+
+<PageTitle>Marking and results · ExamShield</PageTitle>
+<PageHeader Section="Examiner" Title="Marking and Results" Description="Objective questions are marked automatically when a candidate submits. Mark essays and unkeyed short answers here, then release results to candidates.">
+    <Actions>
+        <select aria-label="Examination" value="@ExamId" @onchange="ChangeExam">
+            @foreach (var e in Exams) { <option value="@e.Id">@e.Code · @e.Title</option> }
+        </select>
+        <GlassButton OnClick="ExportCsv">Export CSV</GlassButton>
+        <GlassButton Variant="primary" OnClick="Release">Release marked results</GlassButton>
+    </Actions>
+</PageHeader>
+
+<div class="stat-grid compact-stats">
+    <StatTile Icon="users" Value="@Rows.Count.ToString()" Label="Attempts" />
+    <StatTile Icon="check" Value="@Rows.Count(r => r.Status != "inprogress").ToString()" Label="Submitted" />
+    <StatTile Icon="edit" Value="@Rows.Count(r => r.Status != "inprogress" && !r.FullyMarked).ToString()" Label="Need marking" Tone="attention" />
+    <StatTile Icon="reports" Value="@Average" Label="Average score" />
+    <StatTile Icon="notices" Value="@Rows.Count(r => r.Released).ToString()" Label="Released" Tone="ready" />
+</div>
+
+<div class="workspace-split">
+    <GlassCard Title="Candidates" Eyebrow="Select one to mark" Class="span-two">
+        <div class="table-wrap">
+            <table class="glass-table">
+                <thead><tr><th>Cand.</th><th>Name</th><th>Status</th><th>Submitted</th><th>Score</th><th>Marking</th></tr></thead>
+                <tbody>
+                    @foreach (var r in Rows)
+                    {
+                        <tr @onclick="() => Open(r.AttemptId)" style="cursor:pointer;@(Sheet?.AttemptId == r.AttemptId ? "background:rgba(255,255,255,.06)" : "")">
+                            <td>@r.Number</td><td>@r.Name</td><td>@StatusText(r.Status)</td>
+                            <td>@(r.SubmittedMs is { } s ? Local(s) : "—")</td>
+                            <td>@(r.Score is { } sc ? $"{sc:0.#} / {r.Total}" : "—")</td>
+                            <td><StatusBadge Tone="@(r.Status == "inprogress" ? "neutral" : r.FullyMarked ? (r.Released ? "ready" : "neutral") : "attention")">@(r.Status == "inprogress" ? "Sitting" : r.FullyMarked ? (r.Released ? "Released" : "Marked") : "To mark")</StatusBadge></td>
+                        </tr>
+                    }
+                    @if (Rows.Count == 0) { <tr><td colspan="6">No attempts yet.</td></tr> }
+                </tbody>
+            </table>
+        </div>
+    </GlassCard>
+</div>
+
+@if (Sheet is not null)
+{
+    <GlassCard Title="@($"{Sheet.Number} · {Sheet.Name}")" Eyebrow="@($"{StatusText(Sheet.Status)} · {Sheet.Score?.ToString("0.#") ?? "—"} / {Sheet.Total} points")">
+        @foreach (var item in Sheet.Items)
+        {
+            <section style="border-top:1px solid var(--line);padding:16px 0">
+                <div style="display:flex;justify-content:space-between;gap:12px;align-items:baseline">
+                    <h3 style="margin:0;font-size:.9rem">Question @item.Number <span style="color:var(--muted);font-weight:400">· @item.Type · @item.Marks points@(item.Flagged ? " · flagged by candidate" : "")</span></h3>
+                    <strong>@(item.Awarded is { } aw ? $"{aw:0.#} / {item.Marks}" : "Not marked")</strong>
+                </div>
+                <p style="white-space:pre-wrap;margin:8px 0">@item.Stem</p>
+                @if (item.Options.Count > 0)
+                {
+                    <ul style="margin:0 0 8px;padding-left:18px;font-size:.78rem">
+                        @foreach (var o in item.Options)
+                        {
+                            var chosen = item.Selected.Contains(o.Id);
+                            <li style="@(chosen ? "font-weight:700" : "")">@o.Text @(o.IsCorrect ? "✓ correct" : "") @(chosen ? "← chosen" : "")</li>
+                        }
+                    </ul>
+                }
+                else
+                {
+                    <div style="white-space:pre-wrap;padding:10px 12px;border:1px solid var(--line);border-radius:10px;font-size:.8rem">@(string.IsNullOrWhiteSpace(ExamRepository.PlainText(item.Text)) ? "(no answer)" : ExamRepository.PlainText(item.Text))</div>
+                    @if (item.Accepted.Count > 0) { <small style="color:var(--muted)">Accepted answers: @string.Join(", ", item.Accepted)</small> }
+                    @if (item.Type == "Essay") { <small style="color:var(--muted);display:block">@WordCount(item.Text) words</small> }
+                }
+                @if (!item.AutoMarked && Sheet.Status != "inprogress")
+                {
+                    var key = item.QuestionId;
+                    <div style="display:flex;gap:10px;align-items:end;margin-top:10px;flex-wrap:wrap">
+                        <div class="field-group" style="margin:0;width:120px"><label>Points (0–@item.Marks)</label><input type="number" min="0" max="@item.Marks" step="0.5" value="@(Draft.GetValueOrDefault(key, item.Awarded?.ToString(CultureInfo.InvariantCulture) ?? ""))" @onchange="e => Draft[key] = (string?)e.Value ?? string.Empty" /></div>
+                        <div class="field-group" style="margin:0;flex:1;min-width:200px"><label>Comment (optional)</label><input value="@(Notes.GetValueOrDefault(key, item.Note ?? ""))" @onchange="e => Notes[key] = (string?)e.Value ?? string.Empty" /></div>
+                        <GlassButton Variant="primary" OnClick="() => SaveMark(item)">Save mark</GlassButton>
+                    </div>
+                }
+            </section>
+        }
+    </GlassCard>
+}
+<ToastHost Title="@ToastTitle" Message="@Toast" OnDismiss="() => Toast = null" />
+
+@code {
+    private List<Exam> Exams { get; set; } = [];
+    private Guid ExamId { get; set; }
+    private List<ExamRepository.ResultRow> Rows { get; set; } = [];
+    private ExamRepository.MarkingSheet? Sheet { get; set; }
+    private Dictionary<Guid, string> Draft { get; } = [];
+    private Dictionary<Guid, string> Notes { get; } = [];
+    private string? Toast { get; set; }
+    private string ToastTitle { get; set; } = "";
+    private System.Threading.Timer? _timer;
+    private string Average => Rows.Where(r => r.Score is not null && r.Status != "inprogress").Select(r => r.Score!.Value).DefaultIfEmpty().Average().ToString("0.#");
+
+    protected override async Task OnInitializedAsync()
+    {
+        Exams = (await Repo.GetExamsAsync()).Where(e => e.Status != ExamStatus.Draft).ToList();
+        ExamId = Exams.FirstOrDefault(e => e.Status == ExamStatus.Running)?.Id ?? Exams.FirstOrDefault()?.Id ?? Guid.Empty;
+        await Reload();
+        _timer = new System.Threading.Timer(_ => InvokeAsync(async () => { Rows = await Repo.GetResultsAsync(ExamId); StateHasChanged(); }), null, 5000, 5000);
+    }
+
+    private async Task Reload()
+    {
+        Rows = await Repo.GetResultsAsync(ExamId);
+        if (Sheet is not null) Sheet = await Repo.GetMarkingSheetAsync(Sheet.AttemptId);
+    }
+
+    private async Task ChangeExam(ChangeEventArgs e) { ExamId = Guid.Parse((string)e.Value!); Sheet = null; await Reload(); }
+    private async Task Open(Guid attemptId) { Draft.Clear(); Notes.Clear(); Sheet = await Repo.GetMarkingSheetAsync(attemptId); }
+
+    private async Task SaveMark(ExamRepository.MarkingItem item)
+    {
+        if (!double.TryParse(Draft.GetValueOrDefault(item.QuestionId, item.Awarded?.ToString(CultureInfo.InvariantCulture) ?? ""), NumberStyles.Float, CultureInfo.InvariantCulture, out var points) || points < 0 || points > item.Marks)
+        { Show("Check the points", $"Enter a number from 0 to {item.Marks}."); return; }
+        await Repo.SetMarkAsync(Sheet!.AttemptId, item.QuestionId, points, Notes.GetValueOrDefault(item.QuestionId, item.Note ?? ""));
+        await Reload();
+        Show("Mark saved", $"Question {item.Number}: {points:0.#} of {item.Marks}.");
+    }
+
+    private async Task Release() { var n = await Repo.ReleaseResultsAsync(ExamId); await Reload(); Show("Results released", $"{n} fully marked result(s) are now visible to candidates."); }
+
+    private async Task ExportCsv()
+    {
+        var csv = await Repo.ExportCsvAsync("results");
+        await JS.InvokeVoidAsync("eval", $"(() => {{ const a = document.createElement('a'); a.href = 'data:text/csv;charset=utf-8,' + encodeURIComponent({System.Text.Json.JsonSerializer.Serialize(csv)}); a.download = 'examshield-results.csv'; a.click(); }})()");
+    }
+
+    private void Show(string t, string m) { ToastTitle = t; Toast = m; }
+    private static string StatusText(string s) => s switch { "inprogress" => "Sitting", "autosubmitted" => "Auto-submitted", "submitted" => "Submitted", _ => s };
+    private static string Local(long ms) => DateTimeOffset.FromUnixTimeMilliseconds(ms).ToOffset(TimeSpan.FromHours(5)).ToString("dd MMM HH:mm");
+    private static int WordCount(string? html) => ExamRepository.PlainText(html).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
+    public void Dispose() => _timer?.Dispose();
+}

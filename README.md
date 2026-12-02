@@ -12,7 +12,7 @@ The implementation follows the supplied visual reference and the user’s restra
 | Muted text | `#A6A8AA` |
 | Primary text | `#F0EFEC` |
 
-The browser defaults to an explicitly labeled simulation provider. Real policy inspection and provisioning are local Windows-only paths and must run only on an institution-owned, explicitly authorized test device. Phase 2 has no Python backend, database, remote-control service, production authentication, authoritative timing or server deployment.
+The browser defaults to an explicitly labeled simulation provider. Real policy inspection and provisioning are local Windows-only paths and must run only on an institution-owned, explicitly authorized test device. The examination itself (tests, candidate answers, timing, submission and marking) now has a real backend with a database and server-authoritative timing; see the candidate section below. Device lockdown is still a local pilot with no remote-control service, and staff sign-in remains the demo login.
 
 **Acceptance status:** Phase 2 is not complete and is a no-go for candidate use until the native Windows security and independent recovery rows in [phase2-test-matrix.csv](docs/phase2/phase2-test-matrix.csv) pass. See [phase2-acceptance.md](docs/phase2/phase2-acceptance.md).
 
@@ -24,6 +24,31 @@ The browser defaults to an explicitly labeled simulation provider. Real policy i
 - A supported Enterprise/Education Windows test device for Shell Launcher and Keyboard Filter pilot work
 - A separately verified rescue administrator and VM snapshot/out-of-band backup before any policy apply
 - macOS or Linux can compile the web app and can cross-compile WPF with `EnableWindowsTargeting`, but cannot run or visually validate WPF
+
+## Candidate exam client (browser) and examination backend
+
+Candidates sit their tests in Chrome at **`/candidate/`**. The test player works the way students know from common online exam systems:
+
+- a header with the candidate number, the connection and save status, the timer (click it to hide or show), messages from the invigilator, and an options menu with text size, contrast and the table of contents;
+- a numbered navigation bar along the bottom with an introduction page, the questions and the submission page. Answered questions are underlined, the current one is highlighted, and flagged ones carry a flag;
+- question types: single choice, multiple choice, true/false, numeric, short answer and essay. The essay editor has formatting, lists, special characters, undo/redo, a word count, full screen and 15-minute backup snapshots;
+- the submission page shows "All questions / Not attempted / Flagged" with **Submit and return to Dashboard**. Candidates can keep working after submitting until the test closes;
+- answers autosave. If the connection drops, they are kept on the device and sent when it returns. When time runs out, the server submits the test automatically;
+- browser exam security: full screen is required, leaving it or switching away is recorded, pasting from outside the test is blocked, and restricted shortcuts are blocked. All of these events reach the invigilator.
+
+The backend is part of `ExamShield.Web`: an SQLite database (`src/ExamShield.Web/App_Data/examshield.db`, created and seeded on first run), the JSON API under `/api/candidate`, and a background service that submits attempts when the time is up. The staff pages now use it:
+
+- `/invigilator` is the live monitor. It shows real candidates, progress and events, and lets staff message one candidate or everyone, give extra time, submit or reopen a test, and open or close the test now;
+- `/examiner/results` covers marking and results. Objective questions are marked automatically. Staff mark essays and unkeyed short answers, release results, and export CSV;
+- the question bank, the question editor (with the new Numeric type and answer keys), the exam builder (questions, roster, rules and test code are saved) and the incident center all run on the database.
+
+Candidate demo logins: candidate numbers **001–040**, PIN **1234**. Candidate 024 is Ali Khan. The *Data Structures — Midterm* opens immediately on first run. The *Algorithms — Quiz 4* opens 20 minutes later and needs the test code **ALG4**. Delete `App_Data/examshield.db` to start again from fresh data.
+
+```bash
+ASPNETCORE_ENVIRONMENT=Development dotnet run --project src/ExamShield.Web/ExamShield.Web.csproj
+# then open http://localhost:<port>/candidate/ in Chrome
+dotnet run --project tests/ExamShield.Backend.Tests/ExamShield.Backend.Tests.csproj
+```
 
 ## Run the staff app
 
