@@ -1,12 +1,13 @@
 @page "/examiner/builder"
 @inject IQuestionBankService Bank
-@inject IExamService Exams
-@inject IClock Clock
+@inject ExamShield.Web.Backend.SubjectScope Scope
 @inject NavigationManager Navigation
+@inject AuthenticationStateProvider Auth
+@using ExamShield.Web.Backend
 @inject ExamShield.Web.Backend.ExamRepository Repo
 
 <PageTitle>Exam builder · ExamShield</PageTitle>
-<PageHeader Section="Examiner / Examinations" Title="Build an Examination" Description="Complete all six connected steps. Draft state is preserved while this page remains open."><Actions><GlassButton OnClick="SaveDraft">Save draft</GlassButton></Actions></PageHeader>
+<PageHeader Section="Examiner / Examinations" Title="Build an Examination" Description="Choose the questions and rules, set the exam window, and publish. Students enrolled in the subject see it automatically." />
 
 <div class="builder-stepper" aria-label="Exam builder progress">
     @for (var index = 0; index < Steps.Length; index++) { var stepIndex = index; <button type="button" class="@(Step == index ? "current" : index < Step ? "complete" : null)" @onclick="() => GoTo(stepIndex)"><span>@(index < Step ? "✓" : (index + 1).ToString())</span><strong>@Steps[index]</strong></button> }
@@ -16,22 +17,62 @@
         @switch (Step)
         {
             case 0:
-                <div class="settings-grid"><div class="field-group"><label>Exam title</label><input @bind="Draft.Title" /></div><div class="field-group"><label>Code</label><input @bind="Draft.Code" /></div><div class="field-group"><label>Subject</label><input @bind="Draft.Subject" /></div><div class="field-group"><label>Total marks target</label><input type="number" min="1" @bind="Draft.TotalMarks" /></div></div><div class="field-group"><label>Candidate instructions</label><textarea @bind="Draft.Instructions"></textarea></div>
+                <div class="settings-grid"><div class="field-group"><label>Exam title</label><input @bind="Draft.Title" /></div><div class="field-group"><label>Code</label><input @bind="Draft.Code" /></div><div class="field-group"><label>Subject</label>@if (Scope.Allowed.Count > 0) { <select @bind="Draft.Subject"><option value="">Choose a subject</option>@foreach (var subject in Scope.Allowed) { <option value="@subject">@subject</option> }</select> } else { <p class="form-error">An administrator has not given you a subject yet, so you cannot create exams.</p> }</div><div class="field-group"><label>Total marks target</label><input type="number" min="1" @bind="Draft.TotalMarks" /></div></div><div class="field-group"><label>Candidate instructions</label><textarea @bind="Draft.Instructions"></textarea></div>
                 break;
             case 1:
-                <div class="question-pick-list">@foreach (var question in Questions) { var selected = Draft.QuestionIds.Contains(question.Id); <button type="button" class="@(selected ? "selected" : null)" @onclick="() => ToggleQuestion(question)"><span class="selection-check">@(selected ? "✓" : "+")</span><span><strong>@question.Stem</strong><small>@question.Type · @question.Topic</small></span><b>@question.Marks marks</b></button> }</div>
+                <div class="field-group upload-box">
+                    <div class="upload-head">
+                        <div><label for="qfile">Upload a PDF or Word file instead of adding questions one by one</label>
+                            <small>Download the template, type your MCQ, short and long questions into it, save it, then upload it here.</small></div>
+                        <div class="upload-downloads">
+                            <a class="glass-button button-primary" href="/templates/examshield-fillable-template.pdf" download="ExamShield-fillable-question-paper.pdf">↓ Fillable PDF template</a>
+                            <a class="glass-button" href="/templates/examshield-question-template.docx" download="ExamShield-question-template.docx">↓ Word template</a>
+                        </div>
+                    </div>
+                    <InputFile id="qfile" OnChange="UploadQuestions" accept=".pdf,.docx" />
+                    @if (UploadBusy) { <small>Reading the file…</small> }
+                    @if (UploadMessage is not null) { <div class="form-hint">@UploadMessage</div> }
+                    @foreach (var problem in UploadProblems) { <div class="form-error">@problem</div> }
+                </div>
+                <div class="field-group"><label for="builder-question-search">Find questions</label><input id="builder-question-search" @bind="QuestionSearch" @bind:event="oninput" placeholder="Search question text, topic or subject" /></div>
+                <div class="question-pick-list">@foreach (var question in Questions.Where(q => $"{q.Stem} {q.Topic} {q.Subject}".Contains(QuestionSearch, StringComparison.OrdinalIgnoreCase))) { var selected = Draft.QuestionIds.Contains(question.Id); <button type="button" class="@(selected ? "selected" : null)" @onclick="() => ToggleQuestion(question)"><span class="selection-check">@(selected ? "✓" : "+")</span><span><strong>@question.Stem</strong><small>@question.Type · @question.Topic</small></span><b>@question.Marks marks</b></button> }</div>
                 break;
             case 2:
-                <div class="settings-grid"><div class="field-group"><label>Duration (minutes)</label><input type="number" min="1" @bind="Draft.DurationMinutes" /></div><div class="field-group"><label>Attempt limit</label><select><option>One attempt</option></select></div></div><label class="switch-row"><span><strong>Free navigation</strong><small>Candidates can go back to earlier questions. Off = forward only.</small></span><input type="checkbox" @bind="Draft.AllowNavigation" /><i></i></label><label class="switch-row"><span><strong>Flag for review</strong><small>Allow candidates to flag questions.</small></span><input type="checkbox" @bind="Draft.AllowFlagging" /><i></i></label><label class="switch-row"><span><strong>Full screen required</strong><small>The browser test runs in full screen; leaving it is recorded.</small></span><input type="checkbox" @bind="Draft.RequireFullscreen" /><i></i></label><label class="switch-row"><span><strong>Block copy and paste</strong><small>Text from outside the test cannot be pasted in.</small></span><input type="checkbox" @bind="Draft.BlockClipboard" /><i></i></label><div class="field-group"><label>Test code (optional)</label><input @bind="Draft.AccessCode" placeholder="Given to candidates by the invigilator" /></div>
+                <div class="field-group"><label for="exam-duration">Duration (minutes)</label><input id="exam-duration" type="number" min="1" max="720" @bind="Draft.DurationMinutes" /></div>
+                <label class="switch-row"><span><strong>Free navigation</strong><small>Candidates can go back to earlier questions.</small></span><input type="checkbox" @bind="Draft.AllowNavigation" /><i></i></label>
+                <label class="switch-row"><span><strong>Flag for review</strong><small>Allow candidates to flag questions.</small></span><input type="checkbox" @bind="Draft.AllowFlagging" /><i></i></label>
+                <label class="switch-row"><span><strong>Full screen required</strong><small>Leaving full screen during the test is recorded.</small></span><input type="checkbox" @bind="Draft.RequireFullscreen" /><i></i></label>
+                <label class="switch-row"><span><strong>Block copy and paste</strong><small>Prevent pasting text from outside the test.</small></span><input type="checkbox" @bind="Draft.BlockClipboard" /><i></i></label>
                 break;
             case 3:
-                <div class="assignment-summary"><div><strong>@Draft.CandidateCount</strong><span>candidates selected</span></div><div><strong>40</strong><span>Hall A capacity</span></div><div><strong>@(40 - Draft.CandidateCount)</strong><span>seats available</span></div></div><div class="range-row"><label for="candidate-count">Demo roster size</label><input id="candidate-count" type="range" min="1" max="40" @bind="Draft.CandidateCount" /><output>@Draft.CandidateCount</output></div>@if (Draft.CandidateCount > 36) { <div class="policy-banner"><span>!</span><p>Only 36 devices are currently ready. Additional candidates need reassignment or remediation.</p></div> }
+                <div class="assignment-summary"><div><strong>@Draft.CandidateCount</strong><span>students will take this exam</span></div><div><strong>@Enrolled.Count</strong><span>enrolled in @(string.IsNullOrWhiteSpace(Draft.Subject) ? "this subject" : Draft.Subject)</span></div></div>
+                <p>Everyone enrolled in the subject is ticked. Untick a student to exempt them, or tick any other student to add them one by one.</p>
+                <div class="inline-actions"><GlassButton OnClick="TickEnrolled">Tick all enrolled</GlassButton> <GlassButton OnClick="UntickAll">Untick everyone</GlassButton></div>
+                <div class="field-group"><label for="builder-hall">Hall (optional)</label>
+                    <select id="builder-hall" @bind="Draft.HallId"><option value="@Guid.Empty">No hall: students use their own computers</option>
+                    @foreach (var hall in Halls) { <option value="@hall.Id">@hall.Name (@hall.Capacity seats)</option> }
+                    </select>
+                </div>
+                @if (Draft.HallId != Guid.Empty && Draft.CandidateCount > Capacity) { <p role="alert" class="form-error">This hall has @Capacity seats but @Draft.CandidateCount students are ticked. Untick some, or choose a bigger hall or no hall.</p> }
+                <label class="switch-row"><span><strong>Require the ExamShield app</strong><small>Students must use the Windows or Mac ExamShield app. With a hall, it must be the computer linked to their seat.</small></span><input type="checkbox" @bind="Draft.RequireApp" /><i></i></label>
+                <div class="field-group"><label for="roster-search">Students</label><input id="roster-search" @bind="Search" @bind:event="oninput" placeholder="Search by name or roll number" /></div>
+                <div class="student-roster">
+                    @foreach (var student in Students.OrderByDescending(s => EnrolledIds.Contains(s.Id)).ThenBy(s => s.Number).Where(s => (s.Name + " " + s.Number).Contains(Search, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        var ticked = Draft.CandidateIds.Contains(student.Id);
+                        <label><input type="checkbox" checked="@ticked" @onchange="() => ToggleCandidate(student.Id)" />
+                            <span><strong>@student.Name</strong><small>@student.Number · @(EnrolledIds.Contains(student.Id) ? (ticked ? "Enrolled" : "Enrolled · exempt") : (ticked ? "Added by hand" : "Not enrolled"))</small></span></label>
+                    }
+                </div>
                 break;
             case 4:
-                <div class="settings-grid"><div class="field-group"><label>Start date · YYYY-MM-DD</label><input type="text" inputmode="numeric" @bind="Draft.StartDate" /></div><div class="field-group"><label>Start time · PKT · HH:MM</label><input type="text" inputmode="numeric" @bind="Draft.StartTime" /></div><div class="field-group"><label>Hall</label><select @bind="Draft.Hall"><option>Hall A</option><option>Hall B</option><option>Hall C</option></select></div><div class="field-group"><label>Time zone</label><input value="Asia/Karachi · UTC+05:00" readonly /></div></div>@if (Draft.Hall == "Hall B") { <div class="form-error">Hall B has a mock maintenance conflict at this time. Choose Hall A or reschedule.</div> }
+                <div class="settings-grid">
+                    <div class="field-group"><label for="start-date">Start date</label><input id="start-date" type="date" @bind="Draft.StartDate" /></div>
+                    <div class="field-group"><label for="start-time">Start time (PKT)</label><input id="start-time" type="time" @bind="Draft.StartTime" /></div>
+                </div>
                 break;
             case 5:
-                <div class="review-sections"><section><span>Basics</span><strong>@Draft.Title</strong><small>@Draft.Code · @Draft.Subject</small></section><section><span>Questions</span><strong>@Draft.QuestionIds.Count selected · @SelectedMarks marks</strong><small>Target @Draft.TotalMarks marks</small></section><section><span>Rules</span><strong>@Draft.DurationMinutes minutes</strong><small>Navigation @(Draft.AllowNavigation ? "enabled" : "disabled") · Flagging @(Draft.AllowFlagging ? "enabled" : "disabled")</small></section><section><span>Assignment</span><strong>@Draft.CandidateCount candidates</strong><small>@Draft.Hall</small></section><section><span>Schedule</span><strong>@Draft.StartDate · @Draft.StartTime</strong><small>Asia/Karachi (PKT)</small></section></div><label class="acknowledge-row"><input type="checkbox" @bind="Draft.Acknowledged" /><span>I have reviewed the examination. Publishing makes it available to the assigned candidates at the scheduled time.</span></label>
+                <div class="review-sections"><section><span>Basics</span><strong>@Draft.Title</strong><small>@Draft.Code · @Draft.Subject</small></section><section><span>Questions</span><strong>@Draft.QuestionIds.Count selected · @SelectedMarks marks</strong></section><section><span>Rules</span><strong>@Draft.DurationMinutes minutes</strong></section><section><span>Assignment</span><strong>@Draft.CandidateCount students</strong><small>@SelectedHall?.Name</small></section><section><span>Schedule</span><strong>@Draft.StartDate.ToString("dd MMM yyyy") · @Draft.StartTime.ToString("HH:mm")</strong><small>Asia/Karachi (PKT)</small></section></div><label class="acknowledge-row"><input type="checkbox" @bind="Draft.Acknowledged" /><span>I have reviewed the questions, assigned students and exam window.</span></label>
                 break;
         }
         @if (!string.IsNullOrWhiteSpace(Error)) { <div class="form-error">@Error</div> }
@@ -39,49 +80,145 @@
     </GlassCard>
     <aside>
         <GlassCard Title="Exam summary" Eyebrow="Updates live">
-            <div class="summary-metrics"><div><strong>@Draft.QuestionIds.Count</strong><span>questions</span></div><div><strong>@SelectedMarks</strong><span>selected marks</span></div><div><strong>@Draft.DurationMinutes</strong><span>minutes</span></div><div><strong>@Draft.CandidateCount</strong><span>candidates</span></div></div>
+            <div class="summary-metrics"><div><strong>@Draft.QuestionIds.Count</strong><span>questions</span></div><div><strong>@SelectedMarks</strong><span>selected marks</span></div><div><strong>@Draft.DurationMinutes</strong><span>minutes</span></div><div><strong>@Enrolled.Count</strong><span>students</span></div></div>
             <div class="time-budget"><span>Recommended pace</span><strong>@Pace</strong><small>minutes per selected question</small></div>
             <StatusBadge Tone="@(IsValidThroughStep ? "ready" : "attention")">@(IsValidThroughStep ? "Current step complete" : "Needs review")</StatusBadge>
         </GlassCard>
     </aside>
 </div>
-<ToastHost Title="Draft saved" Message="@Toast" OnDismiss="() => Toast = null" />
 
 @code {
-    private static readonly string[] Steps = ["Basics", "Questions", "Exam Rules", "Candidate Assignment", "Schedule", "Review & Publish"];
+    private static readonly string[] Steps = ["Basics", "Questions", "Exam Rules", "Students & Hall", "Schedule", "Review & Publish"];
     private int Step { get; set; }
     private DraftModel Draft { get; } = new();
     private List<Question> Questions { get; set; } = [];
+    private List<ExamRepository.HallPlan> Halls { get; set; } = [];
+    private List<CandidateRow> Students { get; set; } = [];
+    private string Search { get; set; } = "";
+    private string QuestionSearch { get; set; } = "";
+    private ExamRepository.HallPlan? SelectedHall => Halls.FirstOrDefault(h => h.Id == Draft.HallId);
+    private int Capacity => SelectedHall?.Capacity ?? 0;
     private string? Error { get; set; }
-    private string? Toast { get; set; }
+    private bool UploadBusy { get; set; }
+    private string? UploadMessage { get; set; }
+    private List<string> UploadProblems { get; set; } = [];
+    private async Task UploadQuestions(InputFileChangeEventArgs e)
+    {
+        UploadBusy = true; UploadMessage = null; UploadProblems = [];
+        try
+        {
+            await using var stream = e.File.OpenReadStream(10 * 1024 * 1024);
+            var parsed = await ExamShield.Web.Backend.QuestionImporter.ReadAsync(stream, e.File.Name, string.IsNullOrWhiteSpace(Draft.Subject) ? "General" : Draft.Subject.Trim());
+            UploadProblems = parsed.FileErrors.Concat(parsed.Items.Where(i => i.Question is null).Select(i => $"Question {i.Number}: " + string.Join(" ", i.Errors))).ToList();
+            var good = parsed.Items.Where(i => i.Question is not null).Select(i => i.Question!).ToList();
+            if (good.Count > 0)
+            {
+                var imported = await Repo.ImportQuestionSetAsync(good, null);
+                Questions = (await Bank.SearchAsync()).ToList();
+        if (string.IsNullOrWhiteSpace(Draft.Subject)) Draft.Subject = Scope.Selected.Length > 0 ? Scope.Selected : Scope.Restricted && Scope.Allowed.Count == 1 ? Scope.Allowed[0] : "";
+                foreach (var id in imported.QuestionIds) Draft.QuestionIds.Add(id);
+                Draft.TotalMarks = Math.Max(Draft.TotalMarks, SelectedMarks);
+                UploadMessage = $"{imported.QuestionIds.Count} selected. {imported.Added} added to the bank.";
+            }
+            else if (UploadProblems.Count == 0) UploadProblems = ["No questions were found in the file."];
+        }
+        catch (IOException) { UploadProblems = ["The file is larger than 10 MB."]; }
+        UploadBusy = false;
+    }
     private bool Publishing { get; set; }
     private int SelectedMarks => Questions.Where(q => Draft.QuestionIds.Contains(q.Id)).Sum(q => q.Marks);
     private string Pace => Draft.QuestionIds.Count == 0 ? "—" : ((decimal)Draft.DurationMinutes / Draft.QuestionIds.Count).ToString("0.0");
-    private bool IsValidThroughStep => Step switch { 0 => !string.IsNullOrWhiteSpace(Draft.Title) && Draft.DurationMinutes > 0, 1 => Draft.QuestionIds.Count > 0, 2 => Draft.DurationMinutes > 0, 3 => Draft.CandidateCount is > 0 and <= 40, 4 => Draft.Hall != "Hall B", 5 => Draft.Acknowledged, _ => false };
-    protected override async Task OnInitializedAsync() => Questions = (await Bank.SearchAsync()).ToList();
+    private bool IsValidThroughStep => Step switch { 0 => !string.IsNullOrWhiteSpace(Draft.Title) && !string.IsNullOrWhiteSpace(Draft.Subject), 1 => Draft.QuestionIds.Count > 0, 2 => Draft.DurationMinutes is > 0 and <= 720, 3 => Draft.HallId == Guid.Empty || Draft.CandidateCount <= Capacity, 4 => Start >= DateTimeOffset.UtcNow.AddMinutes(-1), 5 => Draft.Acknowledged, _ => false };
+    private DateTimeOffset Start => new(Draft.StartDate.ToDateTime(Draft.StartTime), TimeSpan.FromHours(5));
+    protected override async Task OnInitializedAsync()
+    {
+        Questions = (await Bank.SearchAsync()).ToList();
+        Halls = await Repo.GetHallPlansAsync();
+        Students = (await Repo.GetCandidatesAsync()).Where(c => c.Active).ToList();
+    }
+    private List<CandidateRow> Enrolled { get; set; } = [];
+    private HashSet<Guid> EnrolledIds => Enrolled.Select(c => c.Id).ToHashSet();
+    private string loadedSubject = "\u0000";
+    private async Task LoadEnrolled()
+    {
+        Enrolled = await Repo.GetEnrolledAsync(Draft.Subject);
+        if (loadedSubject != Draft.Subject) { loadedSubject = Draft.Subject; TickEnrolled(); }
+    }
+    private void TickEnrolled() { foreach (var c in Enrolled) Draft.CandidateIds.Add(c.Id); }
+    private void UntickAll() => Draft.CandidateIds.Clear();
+    private async Task AddEnrolled()
+    {
+        var enrolled = await Repo.GetEnrolledAsync(Draft.Subject);
+        foreach (var c in enrolled) Draft.CandidateIds.Add(c.Id);
+    }
+
+    private void ToggleCandidate(Guid id)
+    {
+        if (!Draft.CandidateIds.Remove(id)) Draft.CandidateIds.Add(id);
+    }
     private void ToggleQuestion(Question question) { if (!Draft.QuestionIds.Add(question.Id)) Draft.QuestionIds.Remove(question.Id); Draft.TotalMarks = Math.Max(Draft.TotalMarks, SelectedMarks); }
     private void Previous() { Error = null; if (Step > 0) Step--; }
-    private void Next() { if (!Validate()) return; Step++; Error = null; }
+    private async Task Next()
+    {
+        if (!Validate()) return;
+        if (Step == 0 && await Repo.IsExamCodeInUseAsync(Draft.Code)) { Error = "An exam already uses this code."; return; }
+        Step++; Error = null;
+        if (Step == 3) await LoadEnrolled();
+    }
     private void GoTo(int step) { if (step <= Step) { Step = step; Error = null; } }
     private bool Validate()
     {
-        Error = Step switch { 0 when string.IsNullOrWhiteSpace(Draft.Title) => "Enter an exam title.", 0 when Draft.DurationMinutes <= 0 => "Duration must be greater than zero.", 1 when Draft.QuestionIds.Count == 0 => "Select at least one question.", 3 when Draft.CandidateCount <= 0 => "Assign at least one candidate.", 4 when Draft.Hall == "Hall B" => "Resolve the Hall B conflict before continuing.", _ => null };
+        Error = IsValidThroughStep ? null : Step switch
+        {
+            0 => "Enter an exam title and choose a subject.", 1 => "Select at least one question.", 2 => "Duration must be between 1 and 720 minutes.",
+            3 => "The chosen hall is smaller than the number of ticked students.", 4 => "Choose a start time that has not passed.", _ => "Review the exam before publishing."
+        };
         return Error is null;
     }
-    private void SaveDraft() => Toast = $"{Draft.Title} remains available in this browser circuit.";
     private async Task Publish()
     {
-        if (!Draft.Acknowledged) return; Publishing = true;
-        var start = new DateTimeOffset(DateOnly.Parse(Draft.StartDate).ToDateTime(TimeOnly.Parse(Draft.StartTime)), TimeSpan.FromHours(5));
-        var id = Guid.NewGuid();
-        await Exams.SaveAsync(new Exam(id, Draft.Code, Draft.Title, Draft.Subject, ExamStatus.Scheduled, start, TimeSpan.FromMinutes(Draft.DurationMinutes), SelectedMarks, DemoIds.Examiner, DemoIds.HallA, Draft.Instructions));
-        await Repo.SetExamQuestionsAsync(id, Questions.Where(q => Draft.QuestionIds.Contains(q.Id)).Select(q => q.Id).ToList());
-        await Repo.AssignCandidatesAsync(id, Draft.CandidateCount);
-        await Repo.SetRulesAsync(id, Draft.AllowFlagging, Draft.AllowNavigation, Draft.RequireFullscreen, Draft.BlockClipboard, Draft.AccessCode);
-        Publishing = false; Navigation.NavigateTo("/invigilator");
+        if (!Draft.Acknowledged || Publishing) return;
+        Publishing = true;
+        try
+        {
+            var user = (await Auth.GetAuthenticationStateAsync()).User;
+            if (!Guid.TryParse(user.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value, out var owner)) return;
+            var exam = new Exam(Guid.NewGuid(), Draft.Code.Trim(), Draft.Title.Trim(), Draft.Subject.Trim(), ExamStatus.Scheduled,
+                Start, TimeSpan.FromMinutes(Draft.DurationMinutes), SelectedMarks, owner, Draft.HallId == Guid.Empty ? null : Draft.HallId, Draft.Instructions);
+            await Repo.PublishExamAsync(exam, Questions.Where(q => Draft.QuestionIds.Contains(q.Id)).Select(q => q.Id).ToArray(),
+                Draft.CandidateIds.ToArray(),
+                Draft.AllowFlagging, Draft.AllowNavigation, Draft.RequireFullscreen, Draft.BlockClipboard, Draft.RequireApp, null);
+            Navigation.NavigateTo("/examiner/schedule?published=1");
+        }
+        catch (ArgumentException ex) { Error = ex.Message; }
+        finally { Publishing = false; }
     }
     private sealed class DraftModel
     {
-        public string Title { get; set; } = "Data Structures — Practical"; public string Code { get; set; } = "DS-PR-26"; public string Subject { get; set; } = "Computer Science"; public int TotalMarks { get; set; } = 20; public string Instructions { get; set; } = "Answer every question. Review flagged responses before submission."; public HashSet<Guid> QuestionIds { get; } = []; public int DurationMinutes { get; set; } = 45; public bool AllowNavigation { get; set; } = true; public bool AllowFlagging { get; set; } = true; public int CandidateCount { get; set; } = 32; public string StartDate { get; set; } = DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(5)).AddMinutes(10).ToString("yyyy-MM-dd"); public string StartTime { get; set; } = DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(5)).AddMinutes(10).ToString("HH:mm"); public bool RequireFullscreen { get; set; } = true; public bool BlockClipboard { get; set; } = true; public string? AccessCode { get; set; } public string Hall { get; set; } = "Hall A"; public bool Acknowledged { get; set; }
+        public string Title { get; set; } = "";
+        public string Code { get; set; } = "EX-" + ExamRepository.NewAccessCode();
+        public string Subject { get; set; } = "";
+        public int TotalMarks { get; set; } = 20;
+        public string Instructions { get; set; } = "";
+        public HashSet<Guid> QuestionIds { get; } = [];
+        public HashSet<Guid> CandidateIds { get; } = [];
+        public int CandidateCount => CandidateIds.Count;
+        public int DurationMinutes { get; set; } = 45;
+        public bool AllowNavigation { get; set; } = true;
+        public bool AllowFlagging { get; set; } = true;
+        private static DateTime NextLocalStart => DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(5)).AddMinutes(10).DateTime;
+        public DateOnly StartDate { get; set; }
+        public TimeOnly StartTime { get; set; }
+        public bool RequireFullscreen { get; set; } = true;
+        public bool BlockClipboard { get; set; } = true;
+        public bool RequireApp { get; set; } = true;
+        public DraftModel()
+        {
+            var startingAt = NextLocalStart;
+            StartDate = DateOnly.FromDateTime(startingAt);
+            StartTime = TimeOnly.FromDateTime(startingAt);
+        }
+        public Guid HallId { get; set; }
+        public bool Acknowledged { get; set; }
     }
 }

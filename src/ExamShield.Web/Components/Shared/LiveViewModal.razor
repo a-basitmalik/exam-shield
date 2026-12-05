@@ -1,0 +1,49 @@
+@using Microsoft.JSInterop
+@implements IAsyncDisposable
+@inject IJSRuntime JS
+
+<GlassModal Open="Open" Title="@("Live view · " + Name)" Icon="monitor" Tone="info" OnClose="Close" CloseOnBackdrop="false">
+    <ChildContent>
+        <div class="live-stage">
+            <video id="live-video" autoplay playsinline controls></video>
+            <p id="live-status" role="status" class="live-status">Starting…</p>
+        </div>
+        <p class="live-note">Camera and microphone are shown live and are not recorded. This view is written to the audit log.</p>
+    </ChildContent>
+    <Actions><GlassButton Variant="primary" OnClick="Close">Close</GlassButton></Actions>
+</GlassModal>
+
+@code {
+    [Parameter] public bool Open { get; set; }
+    [Parameter] public string Kind { get; set; } = "candidate";
+    [Parameter] public Guid TargetId { get; set; }
+    [Parameter] public string Name { get; set; } = "";
+    [Parameter] public EventCallback OnClose { get; set; }
+    private Guid started;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (Open && started != TargetId)
+        {
+            started = TargetId;
+            await JS.InvokeVoidAsync("examShieldLive.start", Kind, TargetId, "live-video", "live-status");
+        }
+        else if (!Open && started != Guid.Empty)
+        {
+            started = Guid.Empty;
+            await JS.InvokeVoidAsync("examShieldLive.stop");
+        }
+    }
+
+    private async Task Close()
+    {
+        started = Guid.Empty;
+        try { await JS.InvokeVoidAsync("examShieldLive.stop"); } catch (JSDisconnectedException) { }
+        await OnClose.InvokeAsync();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        try { await JS.InvokeVoidAsync("examShieldLive.stop"); } catch (Exception) { }
+    }
+}

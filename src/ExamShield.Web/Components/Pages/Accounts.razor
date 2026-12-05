@@ -1,0 +1,285 @@
+@page "/admin/users"
+@using ExamShield.Web.Backend
+@using Microsoft.JSInterop
+@inject ExamRepository Repo
+@inject NavigationManager Navigation
+@inject IJSRuntime JS
+@inject AuthenticationStateProvider Auth
+@inject LoginThrottle Throttle
+
+<PageTitle>Accounts · ExamShield</PageTitle>
+<PageHeader Section="Administrator" Title="Accounts" Description="Manage student and staff access. Each new account gets its own generated login."
+            >
+    <Actions><GlassButton OnClick="() => ShowBulk = true">Bulk upload</GlassButton><GlassButton Variant="primary" OnClick="() => ShowCreate = true">Create account</GlassButton></Actions>
+</PageHeader>
+<div class="operations-controls">
+    <div class="field-group"><label for="account-search">Find an account</label><input id="account-search" @bind="Search" @bind:event="oninput" placeholder="Name, email or roll number" /></div>
+    <div class="field-group"><label for="account-role">Role</label><select id="account-role" @bind="Filter">
+        <option>All</option>@foreach (var role in Enum.GetValues<Role>()) { <option>@role</option> }
+    </select></div>
+</div>
+@if (Feedback is not null) { <p role="status" class="ops-feedback">@Feedback</p> }
+<GlassCard Title="Portal accounts">
+    <div class="table-wrap"><table class="glass-table">
+        <thead><tr><th>Name</th><th>Login</th><th>Roll number</th><th>Role</th><th>Subjects</th><th>Access</th><th>Action</th></tr></thead>
+        <tbody>
+        @foreach (var user in Users.Where(u => (Filter == "All" || u.Role.ToString() == Filter) &&
+            $"{u.DisplayName} {u.Email} {u.CandidateNumber}".Contains(Search, StringComparison.OrdinalIgnoreCase)))
+        {
+            <tr><td>@user.DisplayName</td><td>@user.Email</td><td>@(user.CandidateNumber ?? "—")</td><td>@user.Role@(AlsoInv.Contains(user.Id) ? " + Invigilator" : "")</td><td>@(SubjectsOf(user))</td>
+                <td><StatusBadge Tone="@(user.IsActive ? "ready" : "neutral")">@(user.IsActive ? "Active" : "Inactive")</StatusBadge></td>
+                <td><GlassButton OnClick="() => Edit(user, false)">Edit</GlassButton>
+                    <GlassButton OnClick="() => Edit(user, true)">Reset password</GlassButton>
+                    <GlassButton Disabled="@(user.Id == CurrentId)" OnClick="() => Toggle(user)">@(user.IsActive ? "Deactivate" : "Activate")</GlassButton></td></tr>
+        }
+        </tbody>
+    </table></div>
+</GlassCard>
+<GlassModal Open="ShowBulk" Title="@("Bulk upload " + BulkTitle)" OnClose="CloseBulk">
+    <ChildContent>
+        @if (BulkDone is null)
+        {
+            <div class="field-group"><label for="bulk-role">Who are you uploading?</label><select id="bulk-role" value="@BulkRole" @onchange="ChangeBulkRole">
+                <option value="Student">Students</option><option value="Examiner">Examiners</option><option value="Invigilator">Invigilators</option></select></div>
+            <a class="template-download" href="@(BulkRole == Role.Student ? "/templates/students-template.csv" : "/templates/staff-template.csv")" download="@(BulkRole == Role.Student ? "students-template.csv" : "staff-template.csv")">
+                <span class="template-download-icon" aria-hidden="true">↓</span>
+                <span><strong>Download the @(BulkRole == Role.Student ? "students" : "staff") CSV template</strong><small>Fill it in, then upload it below. Opens in Excel, Numbers or Sheets.</small></span>
+            </a>
+            @if (BulkRole == Role.Student) { <p class="template-help">Columns: <strong>roll number</strong>, <strong>name</strong>, <strong>subject</strong> (separate several with “;”) and optional <strong>email</strong>.</p> }
+            else if (BulkRole == Role.Examiner) { <p class="template-help">Columns: <strong>name</strong>, <strong>email</strong>, <strong>subject</strong> (separate several with “;”; each must exist and have no examiner yet) and “yes” in the last column if they also invigilate.</p> }
+            else { <p class="template-help">Columns: <strong>name</strong> and <strong>email</strong>. Invigilators are assigned to exams later, not to subjects.</p> }
+            <div class="field-group"><label for="bulk-file">Student list (.csv or .txt)</label><InputFile id="bulk-file" OnChange="ReadBulk" accept=".csv,.txt" /></div>
+            <div class="field-group"><label for="bulk-subject">Subject for rows without one</label><input id="bulk-subject" @bind="BulkSubject" placeholder="e.g. Computer Science" /></div>
+            @if (BulkRows.Count > 0) { <p role="status" class="ops-feedback">@BulkRows.Count student(s) ready: @string.Join(", ", BulkRows.Take(4).Select(r => r.Name))@(BulkRows.Count > 4 ? "…" : "")</p> }
+            @if (StaffRows.Count > 0) { <p role="status" class="ops-feedback">@StaffRows.Count person(s) ready: @string.Join(", ", StaffRows.Take(4).Select(r => r.Name))@(StaffRows.Count > 4 ? "…" : "")</p> }
+        }
+        else
+        {
+            <p>@BulkDone.Count(r => r.Error is null) account(s) created@(BulkDone.Any(r => r.Error is not null) ? $", {BulkDone.Count(r => r.Error is not null)} skipped" : ""). Download the login Excel now — passwords are not shown again.</p>
+            @foreach (var failed in BulkDone.Where(r => r.Error is not null).Take(8)) { <p class="form-error">@failed.Number @failed.Name: @failed.Error</p> }
+        }
+        @if (Error is not null) { <p role="alert" class="form-error">@Error</p> }
+    </ChildContent>
+    <Actions>
+        <GlassButton OnClick="CloseBulk">@(BulkDone is null ? "Cancel" : "Done")</GlassButton>
+        @if (BulkDone is null) { <GlassButton Variant="primary" Busy="Busy" Disabled="@(Busy || (BulkRole == Role.Student ? BulkRows.Count : StaffRows.Count) == 0)" OnClick="CreateBulk">Create accounts</GlassButton> }
+        else if (BulkWorkbook is not null) { <GlassButton Variant="primary" OnClick="DownloadBulk">Download login Excel</GlassButton> }
+    </Actions>
+</GlassModal>
+<GlassModal Open="ShowCreate" Title="@(Resetting ? "Reset password" : Editing is null ? "Create account" : "Edit account")" OnClose="Close">
+    <ChildContent>
+        @if (Created is null && Resetting)
+        {
+            <p>Generate a new password for @Editing?.DisplayName. Their current sign-in will expire.</p>
+        }
+        else if (Created is null)
+        {
+            <div class="field-group"><label for="account-name">Name</label><input id="account-name" @bind="Name" /></div>
+            <div class="field-group"><label for="account-email">Email</label><input id="account-email" type="email" @bind="Email" /></div>
+            @if (Editing is null) { <div class="field-group"><label for="account-new-role">Role</label><select id="account-new-role" @bind="NewRole">
+                @foreach (var role in Enum.GetValues<Role>()) { <option value="@role">@role</option> }
+            </select></div> }
+            @if (NewRole == Role.Student) { <div class="field-group"><label for="account-roll">Roll number</label><input id="account-roll" @bind="Roll" /></div> }
+            @if (NewRole == Role.Examiner) { <label class="ops-checkbox"><input type="checkbox" @bind="AlsoInvigilates" /> This examiner also invigilates exams (shows in the invigilators list)</label> }
+            @if (NewRole == Role.Student || NewRole == Role.Examiner)
+            {
+                <div class="field-group"><label>Subjects</label>
+                    <small>@(NewRole == Role.Student ? "Tick every subject the student is enrolled in. Exams of those subjects appear in their portal." : "Tick the subjects this examiner sets exams for. A subject can only have one examiner.")</small>
+                    @if (SubjectInfos.Count == 0) { <p class="ops-empty">No subjects yet. Create them first under <a href="/admin/subjects">Subjects</a>.</p> }
+                    <div class="subject-checks">
+                    @foreach (var subject in SubjectInfos)
+                    {
+                        var taken = NewRole == Role.Examiner && subject.ExaminerId is Guid owner && owner != Editing?.Id;
+                        <label class="ops-checkbox"><input type="checkbox" disabled="@taken" checked="@SelectedSubjects.Contains(subject.Name)" @onchange="e => ToggleSubject(subject.Name, (bool)e.Value!)" />
+                            @subject.Name@(taken ? $" (assigned to {subject.ExaminerName})" : "")</label>
+                    }
+                    </div></div>
+            }
+            else if (NewRole == Role.Invigilator) { <p class="template-help">Invigilators are not tied to a subject. An administrator assigns them to individual exams under Live monitoring.</p> }
+        }
+        else
+        {
+            <p>@Created.DisplayName can now sign in as @Created.Role. Download the login workbook before closing this dialog.</p>
+        }
+        @if (Error is not null) { <p role="alert" class="form-error">@Error</p> }
+    </ChildContent>
+    <Actions>
+        <GlassButton OnClick="Close">@(Created is null ? "Cancel" : "Done")</GlassButton>
+        @if (Created is null) { <GlassButton Variant="primary" Busy="Busy" Disabled="Busy" OnClick="Create">@(Resetting ? "Generate new password" : Editing is not null ? "Save changes" : "Generate login")</GlassButton> }
+        else { <GlassButton Variant="primary" OnClick="Download">Download login Excel</GlassButton> }
+    </Actions>
+</GlassModal>
+
+@code {
+    private IReadOnlyList<User> Users = [];
+    private Guid CurrentId;
+    private bool ShowCreate, Busy;
+    private string Search = "", Filter = "All", Name = "", Email = "", Roll = "";
+    private string? Feedback, Error;
+    private Role NewRole = Role.Student;
+    private User? Created;
+    private User? Editing;
+    private bool Resetting;
+    private bool ShowBulk;
+    private string SubjectsText = "";
+    private HashSet<string> SelectedSubjects = new(StringComparer.OrdinalIgnoreCase);
+    private List<ExamRepository.SubjectInfo> SubjectInfos = [];
+    private void ToggleSubject(string name, bool on) { if (on) SelectedSubjects.Add(name); else SelectedSubjects.Remove(name); }
+    private Task SaveSubjectsFor(Guid id, Role role) => role == Role.Examiner ? Repo.SetExaminerSubjectsAsync(id, SelectedSubjects) : role == Role.Student ? Repo.SetSubjectsAsync(id, string.Join(';', SelectedSubjects)) : Task.CompletedTask;
+    private bool AlsoInvigilates;
+    private HashSet<Guid> AlsoInv = [];
+    private Dictionary<Guid, string> SubjectMap = new();
+    private string SubjectsOf(User u) => SubjectMap.TryGetValue(u.Id, out var v) && v.Length > 0 ? v.Replace(";", ", ") : "—";
+    private async Task LoadSubjects() { SubjectMap = await Repo.GetSubjectsMapAsync(); SubjectInfos = await Repo.GetSubjectInfosAsync(); AlsoInv = (await Repo.GetAllStaffAsync()).Where(s => s.AlsoInvigilator).Select(s => s.Id).ToHashSet(); }
+    private string BulkSubject = "";
+    private List<ExamRepository.BulkStudent> BulkRows = [];
+    private List<ExamRepository.BulkStaff> StaffRows = [];
+    private Role BulkRole = Role.Student;
+    private string BulkTitle => BulkRole switch { Role.Examiner => "examiners", Role.Invigilator => "invigilators", _ => "students" };
+    private void ChangeBulkRole(ChangeEventArgs e) { BulkRole = Enum.Parse<Role>(e.Value?.ToString() ?? "Student"); BulkRows = []; StaffRows = []; Error = null; }
+    private List<ExamRepository.BulkResult>? BulkDone;
+    private byte[]? BulkWorkbook;
+
+    private async Task ReadBulk(Microsoft.AspNetCore.Components.Forms.InputFileChangeEventArgs e)
+    {
+        Error = null; BulkRows = []; StaffRows = [];
+        try
+        {
+            using var reader = new StreamReader(e.File.OpenReadStream(2_000_000));
+            var text = await reader.ReadToEndAsync();
+            var lines = text.Split(['\n', '\r'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            static string[] Cells(string line) => line.Split(line.Contains('\t') ? '\t' : line.Contains(';') && !line.Contains(',') ? '|' : ',').Select(c => c.Trim().Trim('"')).ToArray();
+            var map = new Dictionary<string, int>();
+            var first = lines.FirstOrDefault() is { } f ? Cells(f) : [];
+            var header = first.Any(c => new[] { "roll", "number", "name", "id", "email", "subject" }.Any(k => c.ToLowerInvariant().Contains(k)));
+            for (var i = 0; i < first.Length && header; i++)
+            {
+                var c = first[i].ToLowerInvariant();
+                if (c.Contains("invigilat")) map["invigilat"] = i; else if (c.Contains("email")) map["email"] = i; else if (c.Contains("subject") || c.Contains("course")) map["subject"] = i;
+                else if (c.Contains("name")) map["name"] = i; else if (c.Contains("roll") || c.Contains("number") || c == "id") map["roll"] = i;
+            }
+            if (!header && BulkRole == Role.Student) { map["roll"] = 0; map["name"] = 1; map["subject"] = 2; map["email"] = 3; }
+            if (!header && BulkRole != Role.Student) { map["name"] = 0; map["email"] = 1; map["subject"] = 2; map["invigilat"] = 3; }
+            foreach (var line in lines.Skip(header ? 1 : 0))
+            {
+                var cells = Cells(line);
+                string Get(string k) => map.TryGetValue(k, out var i) && i < cells.Length ? cells[i] : "";
+                if (BulkRole != Role.Student)
+                {
+                    var flag = Get("invigilat").ToLowerInvariant();
+                    if (Get("name").Length > 0 && Get("email").Length > 0)
+                        StaffRows.Add(new(Get("name"), Get("email"), Get("subject").Length > 0 ? Get("subject") : BulkSubject, flag is "yes" or "y" or "true" or "1"));
+                    continue;
+                }
+                if (Get("roll").Length == 0 || Get("name").Length == 0) continue;
+                BulkRows.Add(new(Get("roll"), Get("name"), Get("email"), Get("subject").Length > 0 ? Get("subject") : BulkSubject));
+            }
+            if (BulkRole == Role.Student ? BulkRows.Count == 0 : StaffRows.Count == 0) Error = BulkRole == Role.Student ? "No students found. Each row needs a roll number and a name." : "No people found. Each row needs a name and an email.";
+        }
+        catch (Exception) { Error = "That file could not be read. Use a .csv or .txt file under 2 MB."; }
+    }
+
+    private async Task CreateBulk()
+    {
+        if (Busy) return;
+        Busy = true; Error = null;
+        try
+        {
+            if (BulkRole == Role.Student)
+            {
+                var rows = BulkRows.Select(r => r with { Subjects = string.IsNullOrWhiteSpace(r.Subjects) ? BulkSubject : r.Subjects }).ToList();
+                BulkDone = await Repo.BulkCreateStudentsAsync(rows);
+            }
+            else BulkDone = await Repo.BulkCreateStaffAsync(StaffRows.Select(r => r with { Subjects = string.IsNullOrWhiteSpace(r.Subjects) ? BulkSubject : r.Subjects }).ToList(), BulkRole);
+            var ok = BulkDone.Where(r => r.Error is null).ToList();
+            if (ok.Count > 0)
+                BulkWorkbook = CredentialWorkbook.CreateMany(ok.Select(r => (new ExamShield.Contracts.User(Guid.Empty, r.Name, r.Login, BulkRole, CandidateNumber: BulkRole == Role.Student ? r.Number : null), r.Password!, r.Subjects)).ToList(),
+                    new Uri(Navigation.Uri).GetLeftPart(UriPartial.Authority));
+            Users = await Repo.GetUsersAsync();
+            await LoadSubjects();
+        }
+        catch (ArgumentException ex) { Error = ex.Message; }
+        finally { Busy = false; }
+    }
+
+    private async Task DownloadBulk()
+    {
+        if (BulkWorkbook is not null) await JS.InvokeVoidAsync("examShieldDownloadWorkbook", Convert.ToBase64String(BulkWorkbook));
+    }
+
+    private void CloseBulk()
+    {
+        if (Busy) return;
+        if (BulkWorkbook is not null) System.Security.Cryptography.CryptographicOperations.ZeroMemory(BulkWorkbook);
+        BulkWorkbook = null; BulkDone = null; BulkRows = []; StaffRows = []; BulkRole = Role.Student; Error = null; ShowBulk = false;
+    }
+    private byte[]? Workbook;
+
+    protected override async Task OnInitializedAsync()
+    {
+        var principal = (await Auth.GetAuthenticationStateAsync()).User;
+        Guid.TryParse(principal.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value, out CurrentId);
+        Users = await Repo.GetUsersAsync();
+        await LoadSubjects();
+    }
+    private async Task Toggle(User user)
+    {
+        if (user.Id == CurrentId) return;
+        Feedback = await Repo.SetActiveAsync(user.Id, !user.IsActive) ? "Account access updated." : "At least one administrator must remain active.";
+        Users = await Repo.GetUsersAsync();
+    }
+    private async Task Create()
+    {
+        if (Busy) return;
+        Busy = true;
+        Error = null;
+        try
+        {
+            var password = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16));
+            if (Editing is { } account && !Resetting)
+            {
+                await Repo.UpdateAccountAsync(account.Id, Name, Email, Roll);
+                await SaveSubjectsFor(account.Id, account.Role);
+                if (account.Role == Role.Examiner) await Repo.SetAlsoInvigilatorAsync(account.Id, AlsoInvigilates);
+                await LoadSubjects();
+                Users = await Repo.GetUsersAsync();
+                Feedback = "Account updated.";
+                return;
+            }
+            if (Editing is { } resetting)
+            {
+                await Repo.ResetAccountPasswordAsync(resetting.Id, password);
+                if (resetting.Role == Role.Student) Throttle.Succeeded("student", resetting.Id.ToString());
+                else Throttle.Succeeded("staff", resetting.Email);
+                Created = resetting;
+            }
+            else Created = await Repo.CreateUserAsync(new User(Guid.NewGuid(), Name, Email, NewRole, CandidateNumber: NewRole == Role.Student ? Roll : null), password);
+            if (!Resetting && SelectedSubjects.Count > 0) await SaveSubjectsFor(Created.Id, Created.Role);
+            if (!Resetting && Created.Role == Role.Examiner && AlsoInvigilates) await Repo.SetAlsoInvigilatorAsync(Created.Id, true);
+            await LoadSubjects();
+            Workbook = CredentialWorkbook.Create(Created, password, new Uri(Navigation.Uri).GetLeftPart(UriPartial.Authority));
+            Users = await Repo.GetUsersAsync();
+        }
+        catch (ArgumentException ex) { Error = ex.Message; }
+        finally { Busy = false; if (Feedback == "Account updated." && Editing is not null && !Resetting && Error is null) Close(); }
+    }
+    private void Edit(User user, bool reset)
+    {
+        (Editing, Resetting, Name, Email, NewRole, Roll) = (user, reset, user.DisplayName, user.Email, user.Role, user.CandidateNumber ?? "");
+        SelectedSubjects = new(SubjectMap.TryGetValue(user.Id, out var sv) ? sv.Split(';', StringSplitOptions.RemoveEmptyEntries) : [], StringComparer.OrdinalIgnoreCase);
+        AlsoInvigilates = AlsoInv.Contains(user.Id);
+        ShowCreate = true;
+    }
+    private async Task Download()
+    {
+        if (Workbook is not null) await JS.InvokeVoidAsync("examShieldDownloadWorkbook", Convert.ToBase64String(Workbook));
+    }
+    private void Close()
+    {
+        if (Busy) return;
+        if (Workbook is not null) System.Security.Cryptography.CryptographicOperations.ZeroMemory(Workbook);
+        Workbook = null; Created = null; Error = null; ShowCreate = false;
+        (Name, Email, Roll, SubjectsText) = ("", "", "", ""); SelectedSubjects.Clear(); AlsoInvigilates = false;
+        Editing = null; Resetting = false; NewRole = Role.Student;
+    }
+}

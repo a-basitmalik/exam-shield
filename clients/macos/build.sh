@@ -1,30 +1,36 @@
 #!/bin/bash
-# Builds "ExamShield Student.app". Usage: ./build.sh [exam-url] [exit-code]
+# Usage: bash clients/macos/build.sh [exam-url] [output-directory]
 set -euo pipefail
 cd "$(dirname "$0")"
-URL="${1:-https://examshield.nalexustechnologies.com/candidate/}"
-CODE="${2:-SHIELD-EXIT}"
-APP="build/ExamShield Student.app"
-rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-xcrun swiftc -O -target "$(uname -m)-apple-macos13" -o "$APP/Contents/MacOS/ExamShieldStudent" ExamShieldStudent.swift -framework AppKit -framework WebKit
-cat > "$APP/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>CFBundleName</key><string>ExamShield Student</string>
-  <key>CFBundleDisplayName</key><string>ExamShield Student</string>
-  <key>CFBundleIdentifier</key><string>com.examshield.student</string>
-  <key>CFBundleExecutable</key><string>ExamShieldStudent</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
-  <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>LSMinimumSystemVersion</key><string>13.0</string>
-  <key>NSHighResolutionCapable</key><true/>
-  <key>ExamShieldURL</key><string>${URL}</string>
-  <key>ExamShieldExitCode</key><string>${CODE}</string>
-</dict></plist>
-PLIST
-[ -f AppIcon.icns ] && cp AppIcon.icns "$APP/Contents/Resources/"
-codesign --force --deep -s - "$APP"
-echo "Built $APP"
+url="${1:-https://examshield.nalexustechnologies.com/candidate/}"
+output="${2:-$PWD/build}"
+app="$output/ExamShield Student.app"
+if [[ -e "$app" ]]; then
+    printf 'Choose an empty output directory. An app already exists at %s\n' "$app" >&2
+    exit 1
+fi
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+compiler_cache="$(mktemp -d)"
+xcrun swiftc -O -module-cache-path "$compiler_cache" -target "${EXAMSHIELD_ARCH:-$(uname -m)}-apple-macos13" \
+    -o "$app/Contents/MacOS/ExamShieldStudent" ExamShieldStudent.swift LocalJournal.swift -framework AppKit -framework WebKit -framework Security -framework AutomaticAssessmentConfiguration -framework Vision
+cp Info.plist "$app/Contents/Info.plist"
+plutil -replace ExamShieldURL -string "$url" "$app/Contents/Info.plist"
+if [[ -n "${EXAMSHIELD_KIOSK_EXIT_CODE:-}" || "${EXAMSHIELD_KIOSK:-}" == "1" ]]; then
+    plutil -replace ExamShieldKiosk -bool YES "$app/Contents/Info.plist"
+fi
+if [[ -n "${EXAMSHIELD_KIOSK_EXIT_CODE:-}" ]]; then
+    plutil -insert ExamShieldExitCode -string "$EXAMSHIELD_KIOSK_EXIT_CODE" "$app/Contents/Info.plist"
+fi
+cp AppIcon.icns "$app/Contents/Resources/"
+sign_args=(--force --sign "${EXAMSHIELD_SIGNING_IDENTITY:--}")
+if [[ -n "${EXAMSHIELD_MANAGED_ENTITLEMENTS:-}" ]]; then
+    : "${EXAMSHIELD_SIGNING_IDENTITY:?An authorized Apple signing identity is required}"
+    : "${EXAMSHIELD_MANAGED_PROFILE:?An approved provisioning profile is required}"
+    [[ -z "${EXAMSHIELD_KIOSK_EXIT_CODE:-}" ]]
+    plutil -insert ExamShieldManagedAssessment -bool YES "$app/Contents/Info.plist"
+    cp "$EXAMSHIELD_MANAGED_PROFILE" "$app/Contents/embedded.provisionprofile"
+    sign_args+=(--options runtime --entitlements "$EXAMSHIELD_MANAGED_ENTITLEMENTS")
+fi
+codesign "${sign_args[@]}" "$app"
+codesign --verify --strict "$app"
+printf 'Built %s\n' "$app"

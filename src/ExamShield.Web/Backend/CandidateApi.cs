@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
@@ -9,21 +8,53 @@ namespace ExamShield.Web.Backend;
 public static class CandidateApi
 {
     public const string Scheme = "Candidate";
-    private static readonly ConcurrentDictionary<string, (int Fails, DateTimeOffset Until)> Throttle = new();
 
-    public static IServiceCollection AddCandidateAuth(this IServiceCollection services)
+    public static IServiceCollection AddExamShieldAuthentication(this IServiceCollection services)
     {
-        services.AddAuthentication(Scheme).AddCookie(Scheme, o =>
-        {
-            o.Cookie.Name = "examshield_candidate";
-            o.Cookie.HttpOnly = true;
-            o.Cookie.SameSite = SameSiteMode.Strict;
-            o.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
-            o.ExpireTimeSpan = TimeSpan.FromHours(10);
-            o.SlidingExpiration = true;
-            o.Events.OnRedirectToLogin = ctx => { ctx.Response.StatusCode = 401; return Task.CompletedTask; };
-            o.Events.OnRedirectToAccessDenied = ctx => { ctx.Response.StatusCode = 403; return Task.CompletedTask; };
-        });
+        services.AddAuthentication(o =>
+            {
+                o.DefaultAuthenticateScheme = StaffApi.Scheme;
+                o.DefaultChallengeScheme = StaffApi.Scheme;
+                o.DefaultSignInScheme = StaffApi.Scheme;
+            })
+            .AddCookie(Scheme, o =>
+            {
+                o.Cookie.Name = "examshield_candidate";
+                o.Cookie.HttpOnly = true;
+                o.Cookie.SameSite = SameSiteMode.Strict;
+                o.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
+                o.ExpireTimeSpan = TimeSpan.FromHours(10);
+                o.SlidingExpiration = true;
+                o.Events.OnRedirectToLogin = ctx => { ctx.Response.StatusCode = 401; return Task.CompletedTask; };
+                o.Events.OnRedirectToAccessDenied = ctx => { ctx.Response.StatusCode = 403; return Task.CompletedTask; };
+                o.Events.OnValidatePrincipal = async context =>
+                {
+                    var repo = context.HttpContext.RequestServices.GetRequiredService<ExamRepository>();
+                    if (!Guid.TryParse(context.Principal?.FindFirstValue(ClaimTypes.NameIdentifier), out var id) ||
+                        await repo.GetCandidateAsync(id) is not { Active: true } candidate ||
+                        candidate.SecurityStamp != (context.Principal?.FindFirstValue("examshield_candidate_stamp") ?? ""))
+                        context.RejectPrincipal();
+                };
+            })
+            .AddCookie(StaffApi.Scheme, o =>
+            {
+                o.Cookie.Name = "examshield_staff";
+                o.Cookie.HttpOnly = true;
+                o.Cookie.SameSite = SameSiteMode.Strict;
+                o.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
+                o.ExpireTimeSpan = TimeSpan.FromHours(12);
+                o.SlidingExpiration = true;
+                o.Events.OnRedirectToLogin = ctx => { ctx.Response.StatusCode = 401; return Task.CompletedTask; };
+                o.Events.OnRedirectToAccessDenied = ctx => { ctx.Response.StatusCode = 403; return Task.CompletedTask; };
+                o.Events.OnValidatePrincipal = async context =>
+                {
+                    var repo = context.HttpContext.RequestServices.GetRequiredService<ExamRepository>();
+                    if (!Guid.TryParse(context.Principal?.FindFirstValue(ClaimTypes.NameIdentifier), out var id) ||
+                        await repo.GetStaffAsync(id) is not { } staff ||
+                        staff.SecurityStamp != context.Principal?.FindFirstValue("examshield_staff_stamp"))
+                        context.RejectPrincipal();
+                };
+            });
         services.AddAuthorization();
         return services;
     }
@@ -40,9 +71,21 @@ public static class CandidateApi
             if (http.Request.RouteValues.TryGetValue("id", out var raw) && Guid.TryParse(raw?.ToString(), out var attemptId) && http.User.Identity?.IsAuthenticated == true)
             {
                 var repo = http.RequestServices.GetRequiredService<ExamRepository>();
-                if (await repo.CheckSessionAsync(Me(http.User), attemptId, Sid(http.User)) is { } locked)
+                if (await repo.CheckSessionAsync(Me(http.User), attemptId, Sid(http.User), http.Request.Headers["X-ExamShield-Device"].FirstOrDefault()) is { } locked)
                     return Results.Json(new { error = locked[8..], locked = true }, statusCode: 423);
             }
+            return await next(ctx);
+        }
+    }
+
+    private sealed class IdentityFilter : IEndpointFilter
+    {
+        public async ValueTask<object?> InvokeAsync(EndpointFilterInvocationContext ctx, EndpointFilterDelegate next)
+        {
+            var http = ctx.HttpContext;
+            var repo = http.RequestServices.GetRequiredService<ExamRepository>();
+            if (!await repo.IdentityVerifiedAsync(Me(http.User), Sid(http.User)))
+                return Results.Json(new { error = "Complete the face photo and voice check before opening your tests.", identityRequired = true }, statusCode: 428);
             return await next(ctx);
         }
     }
@@ -59,33 +102,41 @@ public static class CandidateApi
     }
 
     public sealed record LoginBody(string? Number, string? Pin);
-    public sealed record StartBody(string? AccessCode);
+    public sealed record StartBody(string? AccessCode, bool RequestAgain);
     public sealed record SaveBody(ExamRepository.ResponseInput[] Responses);
     public sealed record HeartbeatBody(ExamRepository.ClientEvent[]? Events, long SinceMs);
     public sealed record SnapshotBody(Guid QuestionId, string Text);
+    public sealed record IdentityBody(string? CardImage, double VoicePeak, int VoiceDurationMs);
+    public sealed record PasswordBody(string? Current, string? NewPassword);
+    public sealed record WorkstationHeartbeat(string? Name, string? Platform, string? Version, string? EnrollmentCode);
 
     public static void MapCandidateApi(this WebApplication app)
     {
         var api = app.MapGroup("/api/candidate");
+        api.MapPost("/workstation", async (WorkstationHeartbeat body, HttpContext http, ExamRepository repo) =>
+        {
+            var id = await repo.RegisterWorkstationAsync(http.Request.Headers["X-ExamShield-Device"].FirstOrDefault(), body.Name, body.Platform, body.Version, body.EnrollmentCode);
+            return id is Guid value ? Results.Ok(new { id = value }) : Results.Json(new { error = "An administrator must provide a valid, unused enrollment code." }, statusCode: 403);
+        }).RequireRateLimiting("workstation");
 
-        api.MapPost("/login", async (LoginBody body, ExamRepository repo, HttpContext http) =>
+        api.MapPost("/login", async (LoginBody body, ExamRepository repo, HttpContext http, LoginThrottle throttle) =>
         {
             var number = (body.Number ?? "").Trim();
-            if (number.Length == 0 || string.IsNullOrEmpty(body.Pin)) return Results.BadRequest(new { error = "Enter your candidate number and PIN." });
-            if (Throttle.TryGetValue(number, out var t) && t.Until > DateTimeOffset.UtcNow)
-                return Results.Json(new { error = "Too many attempts. Wait a minute and try again." }, statusCode: 429);
+            if (number.Length is 0 or > 254 || body.Pin is not { Length: > 0 and <= 256 }) return Results.BadRequest(new { error = "Enter your username and password." });
+            var accountKey = (await repo.FindCandidateLoginIdAsync(number))?.ToString() ?? number;
+            if (throttle.MinutesLocked("student", accountKey) is > 0 and var wait)
+                return Results.Json(new { error = $"Too many wrong passwords. Try again in {wait} minute(s) or ask your invigilator." }, statusCode: 429);
             var cand = await repo.LoginAsync(number, body.Pin);
             if (cand is null)
             {
-                var fails = Throttle.TryGetValue(number, out var f) ? f.Fails + 1 : 1;
-                Throttle[number] = (fails, fails >= 5 ? DateTimeOffset.UtcNow.AddMinutes(1) : DateTimeOffset.MinValue);
-                return Results.Json(new { error = "The candidate number or PIN is not correct." }, statusCode: 401);
+                throttle.Failed("student", accountKey);
+                return Results.Json(new { error = "The username or password is incorrect." }, statusCode: 401);
             }
-            Throttle.TryRemove(number, out _);
-            var identity = new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, cand.Id.ToString()), new Claim(ClaimTypes.Name, cand.Name), new Claim("sid", Guid.NewGuid().ToString("N"))], Scheme);
+            throttle.Succeeded("student", accountKey);
+            var identity = new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, cand.Id.ToString()), new Claim(ClaimTypes.Name, cand.Name), new Claim("sid", Guid.NewGuid().ToString("N")), new Claim("examshield_candidate_stamp", cand.SecurityStamp)], Scheme);
             await http.SignInAsync(Scheme, new ClaimsPrincipal(identity));
             return Results.Ok(new { cand.Number, cand.Name });
-        }).AddEndpointFilter(RequireClientHeader);
+        }).AddEndpointFilter(RequireClientHeader).RequireRateLimiting("sign-in");
 
         api.MapPost("/logout", async (HttpContext http, ExamRepository repo) =>
         {
@@ -96,23 +147,67 @@ public static class CandidateApi
         }).AddEndpointFilter(RequireClientHeader);
 
         var me = api.MapGroup("").RequireAuthorization(p => p.AddAuthenticationSchemes(Scheme).RequireAuthenticatedUser());
-        var attempts = me.MapGroup("/attempts/{id:guid}").AddEndpointFilter(new SessionFilter());
-
+        me.MapPost("/password", async (PasswordBody body, ClaimsPrincipal user, ExamRepository repo, HttpContext http) =>
+        {
+            if (body.Current is not { Length: > 0 and <= 256 } || body.NewPassword is not { Length: >= 16 and <= 256 })
+                return Results.BadRequest(new { error = "Enter your current password and a new password of 16 to 256 characters." });
+            try { await repo.ResetAccountPasswordAsync(Me(user), body.NewPassword, body.Current); }
+            catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+            await http.SignOutAsync(Scheme);
+            return Results.Ok();
+        }).AddEndpointFilter(RequireClientHeader).RequireRateLimiting("staff-sign-in");
         me.MapGet("/me", async (ClaimsPrincipal user, ExamRepository repo) =>
-            await repo.GetCandidateAsync(Me(user)) is { } c ? Results.Ok(new { c.Number, c.Name, serverNowMs = repo.NowMs }) : Results.Unauthorized());
+            await repo.GetCandidateAsync(Me(user)) is { Active: true } c
+                ? Results.Ok(new
+                {
+                    c.Number, c.Name, identityVerified = await repo.IdentityVerifiedAsync(c.Id, Sid(user)), serverNowMs = repo.NowMs,
+                    microphoneCheck = new { minRms = ExamRepository.MicrophoneMinRms, minActiveMs = ExamRepository.MicrophoneMinActiveMs, windowMs = ExamRepository.MicrophoneWindowMs }
+                })
+                : Results.Unauthorized());
 
-        me.MapGet("/tests", async (ClaimsPrincipal user, ExamRepository repo) =>
+        me.MapPost("/identity", async (IdentityBody body, ClaimsPrincipal user, ExamRepository repo) =>
+        {
+            var value = body.CardImage ?? "";
+            if (!value.StartsWith("data:image/jpeg;base64,", StringComparison.Ordinal) || value.Length > 2_700_000)
+                return Results.BadRequest(new { error = "Take a live photo of your face before continuing." });
+            byte[] image;
+            try { image = Convert.FromBase64String(value[23..]); }
+            catch (FormatException) { return Results.BadRequest(new { error = "The captured photo is not valid." }); }
+            var result = await repo.CompleteIdentityCheckAsync(Me(user), Sid(user), image, body.VoicePeak, body.VoiceDurationMs);
+            return result.Ok ? Results.Ok(result) : Results.BadRequest(result);
+        }).AddEndpointFilter(RequireClientHeader);
+
+        var verified = me.MapGroup("").AddEndpointFilter(new IdentityFilter());
+        var attempts = verified.MapGroup("/attempts/{id:guid}").AddEndpointFilter(new SessionFilter());
+
+        verified.MapGet("/tests", async (ClaimsPrincipal user, ExamRepository repo) =>
             Results.Ok(new { serverNowMs = repo.NowMs, tests = await repo.GetTestsAsync(Me(user)) }));
 
-        me.MapPost("/tests/{examId:guid}/start", async (Guid examId, StartBody body, ClaimsPrincipal user, ExamRepository repo) =>
+        verified.MapPost("/tests/{examId:guid}/start", async (Guid examId, StartBody body, ClaimsPrincipal user, ExamRepository repo, HttpContext http) =>
         {
-            var (attemptId, error) = await repo.StartAsync(Me(user), examId, body.AccessCode, Sid(user));
+            var (attemptId, error) = await repo.StartAsync(Me(user), examId, body.AccessCode, Sid(user), requirePermission: true,
+                deviceToken: http.Request.Headers["X-ExamShield-Device"].FirstOrDefault(), requestAgain: body.RequestAgain);
+            if (error == ExamRepository.PendingStart) return Results.Accepted(value: new { pending = true });
+            if (error?.StartsWith(ExamRepository.RejectedStartPrefix, StringComparison.Ordinal) == true)
+                return Results.Conflict(new { error = error[ExamRepository.RejectedStartPrefix.Length..], rejected = true });
             if (error is not null && error.StartsWith("LOCKED: ")) return Results.Json(new { error = error[8..], locked = true }, statusCode: 423);
             return attemptId is null ? Results.BadRequest(new { error }) : Results.Ok(new { attemptId });
         }).AddEndpointFilter(RequireClientHeader);
 
+        verified.MapPost("/tests/{examId:guid}/reopen", async (Guid examId, ClaimsPrincipal user, ExamRepository repo) =>
+            await repo.RequestReopenAsync(Me(user), examId) ? Results.Ok() : Results.Conflict(new { error = "This test is no longer eligible to reopen." }))
+            .AddEndpointFilter(RequireClientHeader);
+
         attempts.MapGet("", async (Guid id, ClaimsPrincipal user, ExamRepository repo) =>
-            await repo.GetAttemptAsync(Me(user), id) is { } view ? Results.Ok(view) : Results.NotFound());
+            await repo.GetAttemptAsync(Me(user), id) is { Status: "inprogress" } view && view.ServerNowMs < view.DeadlineMs
+                ? Results.Ok(view) : Results.NotFound());
+
+        verified.MapGet("/attempts/{id:guid}/receipt", async (Guid id, ClaimsPrincipal user, ExamRepository repo) =>
+            await repo.GetReceiptAsync(Me(user), id) is { } receipt ? Results.Ok(receipt) : Results.NotFound());
+
+        verified.MapPost("/attempts/{id:guid}/recovery", async (Guid id, SaveBody body, ClaimsPrincipal user, ExamRepository repo) =>
+            body.Responses is not null && await repo.SaveRecoveryAsync(Me(user), id, Sid(user), body.Responses)
+                ? Results.Ok() : Results.Conflict()).AddEndpointFilter(RequireClientHeader);
 
         attempts.MapPut("/responses", async (Guid id, SaveBody body, ClaimsPrincipal user, ExamRepository repo) =>
         {
@@ -131,8 +226,11 @@ public static class CandidateApi
             return r.Ok ? Results.Ok(r) : Results.BadRequest(r);
         }).AddEndpointFilter(RequireClientHeader);
 
-        me.MapGet("/attempts/{id:guid}/result", async (Guid id, ClaimsPrincipal user, ExamRepository repo) =>
-            await repo.GetCandidateResultAsync(Me(user), id) is { } r ? Results.Ok(r) : Results.NotFound());
+        verified.MapGet("/attempts/{id:guid}/result", async (Guid id, ClaimsPrincipal user, ExamRepository repo, HttpContext http) =>
+        {
+            http.Response.Headers.CacheControl = "private, no-store";
+            return await repo.GetCandidateResultAsync(Me(user), id) is { } r ? Results.Ok(r) : Results.NotFound();
+        });
 
         attempts.MapGet("/snapshots/{questionId:guid}", async (Guid id, Guid questionId, ClaimsPrincipal user, ExamRepository repo) =>
             Results.Ok((await repo.GetSnapshotsAsync(Me(user), id, questionId)).Select(s => new { s.Id, s.AtMs, s.Text })));

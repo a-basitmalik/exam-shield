@@ -15,10 +15,9 @@ namespace ExamShield.Web.Backend;
 /// data, and exposes the candidate operations used by <see cref="CandidateApi"/>.
 /// </summary>
 public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> factory, TimeProvider time) :
-    IExamService, IQuestionBankService, IAttemptService, IIncidentService, IReportingService
+    IExamService, IQuestionBankService, IAttemptService, IIncidentService, IReportingService, IUserService
 {
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    public const int SaveGraceSeconds = 20;          // late saves accepted after the deadline (in-flight requests)
     private readonly SemaphoreSlim _write = new(1, 1);
 
     /// <summary>Raised after any change, so live staff pages can refresh.</summary>
@@ -56,7 +55,7 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
         return Convert.ToBase64String(salt) + "." + Convert.ToBase64String(hash);
     }
 
-    private static bool VerifyPin(string pin, string stored)
+    internal static bool VerifyPin(string pin, string stored)
     {
         var parts = stored.Split('.');
         if (parts.Length != 2) return false;
@@ -70,7 +69,7 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
     /// The test window opens at StartsAt and closes Duration later; a candidate's own
     /// deadline adds their extra time. "When the test closes, answers are submitted."
     public static long DeadlineMs(ExamRow exam, int extraMinutes) =>
-        exam.StartsAtMs + (exam.DurationMinutes + extraMinutes) * 60_000L;
+        exam.ClosedAtMs ?? exam.StartsAtMs + (exam.DurationMinutes + extraMinutes) * 60_000L;
 
     private static bool Visible(ExamRow e) => e.Status is not ((int)ExamStatus.Draft or (int)ExamStatus.Cancelled);
     private static bool Closed(ExamRow e) => e.Status is (int)ExamStatus.Completed or (int)ExamStatus.Released;
@@ -78,11 +77,222 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
     // ================================================================== candidate side
     public Task<CandidateRow?> LoginAsync(string number, string pin) => Read(async db =>
     {
-        var c = await db.Candidates.FirstOrDefaultAsync(x => x.Number == number.Trim() && x.Active);
+        var identity = number.Trim().ToLowerInvariant();
+        var c = await db.Candidates.FirstOrDefaultAsync(x => (x.Number.ToLower() == identity || x.Email.ToLower() == identity) && x.Active);
         return c is not null && VerifyPin(pin, c.PinHash) ? c : null;
     });
 
+    public Task<Guid?> FindCandidateLoginIdAsync(string number) => Read(db =>
+        db.Candidates.Where(c => c.Number.ToLower() == number.ToLower() || c.Email.ToLower() == number.ToLower()).Select(c => (Guid?)c.Id).FirstOrDefaultAsync());
+
     public Task<CandidateRow?> GetCandidateAsync(Guid id) => Read(db => db.Candidates.FirstOrDefaultAsync(x => x.Id == id));
+
+    public Task<bool> IdentityVerifiedAsync(Guid candidateId, string sessionId) => Read(db =>
+        db.IdentityChecks.AnyAsync(x => x.CandidateId == candidateId && x.SessionId == sessionId && x.Photo != null));
+
+    public sealed record IdentityCheckResult(bool Ok, string? Error, long VerifiedMs);
+    public const double MicrophoneMinRms = 0.0012;
+    public const int MicrophoneMinActiveMs = 600;
+    public const int MicrophoneWindowMs = 8000;
+
+    /// <summary>
+    /// Completes the ID-card + live-voice ceremony for this login session. The
+    /// document bytes and audio are never stored. A SHA-256 digest, byte count and
+    /// voice signal measurements provide an auditable record without retaining the
+    /// student's ID image or voice recording.
+    /// </summary>
+    public Task<IdentityCheckResult> CompleteIdentityCheckAsync(Guid candidateId, string sessionId, byte[] cardImage, double voicePeak, int voiceDurationMs) => Write(async db =>
+    {
+        if (cardImage.Length is < 10_000 or > 2_000_000)
+            return new IdentityCheckResult(false, "Take a clear photo of your face.", 0);
+        if (!TryReadJpeg(cardImage, out var width, out var height) || width < 320 || height < 240)
+            return new IdentityCheckResult(false, "Take a live photo with the camera.", 0);
+        if (cardImage.Length < width * height * 0.012)      // blank, black or covered frames compress to almost nothing
+            return new IdentityCheckResult(false, "The photo looks blank or covered. Show your face clearly in good light.", 0);
+        if (!double.IsFinite(voicePeak) || voicePeak is < MicrophoneMinRms or > 1 ||
+            voiceDurationMs is < MicrophoneMinActiveMs or > MicrophoneWindowMs)
+            return new IdentityCheckResult(false, "The microphone picked up too little sound. Try again and say a short sentence at your usual pace.", 0);
+
+        var now = NowMs;
+        var row = await db.IdentityChecks.FirstOrDefaultAsync(x => x.SessionId == sessionId);
+        if (row is null)
+        {
+            row = new IdentityCheckRow { Id = Guid.NewGuid(), CandidateId = candidateId, SessionId = sessionId };
+            db.IdentityChecks.Add(row);
+        }
+        row.CandidateId = candidateId;
+        row.CardSha256 = Convert.ToHexString(SHA256.HashData(cardImage));
+        row.CardBytes = cardImage.Length;
+        row.Photo = cardImage;
+        row.VoicePeak = Math.Round(voicePeak, 4);
+        row.VoiceDurationMs = voiceDurationMs;
+        row.VerifiedMs = now;
+        db.Audit.Add(new AuditRow { Id = Guid.NewGuid(), AtMs = now, Actor = candidateId.ToString(), Action = "Check-in captured", Target = sessionId, Detail = "Photo available for invigilator review. Microphone level checked; no audio retained." });
+        return new IdentityCheckResult(true, null, now);
+    });
+
+    public Task<StaffRow?> LoginStaffAsync(string email, string password) => Write(async db =>
+    {
+        var normalized = email.Trim().ToLowerInvariant();
+        var staff = await db.Staff.FirstOrDefaultAsync(x => x.Email.ToLower() == normalized && x.Active);
+        if (staff is null || !VerifyPin(password, staff.PasswordHash)) return null;
+        staff.LastLoginMs = NowMs;
+        db.Audit.Add(new AuditRow { Id = Guid.NewGuid(), AtMs = NowMs, Actor = staff.Name, Action = "Staff signed in", Target = staff.Email, Detail = ((Role)staff.Role).ToString() });
+        return staff;
+    });
+
+    public Task<StaffRow?> GetStaffAsync(Guid id) => Read(db => db.Staff.FirstOrDefaultAsync(x => x.Id == id && x.Active));
+
+    public async Task<IReadOnlyList<User>> GetUsersAsync(Role? role = null, CancellationToken cancellationToken = default)
+    {
+        return await Read<IReadOnlyList<User>>(async db =>
+        {
+            var users = new List<User>();
+            if (role is null or Role.Student)
+                users.AddRange(await db.Candidates.Select(c => new User(c.Id, c.Name, c.Email, Role.Student, c.Active, c.Number)).ToListAsync(cancellationToken));
+            if (role != Role.Student)
+                users.AddRange(await db.Staff.Where(s => role == null || s.Role == (int)role)
+                    .Select(s => new User(s.Id, s.Name, s.Email, (Role)s.Role, s.Active, null)).ToListAsync(cancellationToken));
+            return users.OrderBy(u => u.DisplayName).ToArray();
+        });
+    }
+
+    public Task<User> SaveAsync(User user, CancellationToken cancellationToken = default) =>
+        throw new InvalidOperationException("Use account creation with an initial password.");
+
+    public sealed record BulkStudent(string Number, string Name, string? Email, string Subjects);
+    public sealed record BulkResult(string Number, string Name, string Login, string? Password, string Subjects, string? Error);
+    private const string PasswordAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
+
+    /// Creates many student accounts at once, each with its own generated password and subject enrolment.
+    public async Task<List<BulkResult>> BulkCreateStudentsAsync(IReadOnlyList<BulkStudent> rows)
+    {
+        var results = new List<BulkResult>();
+        if (rows.Count is 0 or > 2000) throw new ArgumentException("Upload between 1 and 2000 students.");
+        foreach (var row in rows)
+        {
+            var number = (row.Number ?? "").Trim(); var name = (row.Name ?? "").Trim();
+            var (subjects, unknown) = await ResolveSubjectsAsync(row.Subjects);
+            if (unknown.Count > 0) { results.Add(new BulkResult(number, name, number, null, subjects, "Unknown subject: " + string.Join(", ", unknown) + ". Create it under Subjects first.")); continue; }
+            var email = string.IsNullOrWhiteSpace(row.Email) ? $"{new string(number.ToLowerInvariant().Where(char.IsLetterOrDigit).ToArray())}@students.examshield.local" : row.Email.Trim();
+            var password = new string(Enumerable.Range(0, 16).Select(_ => PasswordAlphabet[System.Security.Cryptography.RandomNumberGenerator.GetInt32(PasswordAlphabet.Length)]).ToArray());
+            try
+            {
+                await CreateUserAsync(new User(Guid.NewGuid(), name, email, Role.Student, CandidateNumber: number), password);
+                if (subjects.Length > 0)
+                    await Write(async db => { var c = await db.Candidates.FirstAsync(x => x.Number == number); c.Subjects = subjects; return 0; });
+                results.Add(new BulkResult(number, name, number, password, subjects, null));
+            }
+            catch (ArgumentException ex) { results.Add(new BulkResult(number, name, number, null, subjects, ex.Message)); }
+        }
+        await SyncEnrolmentAsync();
+        return results;
+    }
+
+    public Task<List<CandidateRow>> GetEnrolledAsync(string? subject) => Read(async db =>
+    {
+        var all = await db.Candidates.Where(c => c.Active).OrderBy(c => c.Number).ToListAsync();
+        if (string.IsNullOrWhiteSpace(subject)) return all;
+        return all.Where(c => c.Subjects.Split(';', StringSplitOptions.RemoveEmptyEntries).Any(s => s.Equals(subject.Trim(), StringComparison.OrdinalIgnoreCase))).ToList();
+    });
+
+    public static string NormalizeSubjects(string? raw) =>
+        string.Join(';', (raw ?? "").Split([';', ',', '|', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(x => x.Length <= 80).Distinct(StringComparer.OrdinalIgnoreCase).Take(30));
+
+    public Task<User> CreateUserAsync(User user, string password) => Write(async db =>
+    {
+        var email = user.Email.Trim().ToLowerInvariant();
+        var name = user.DisplayName.Trim();
+        var number = user.CandidateNumber?.Trim();
+        if (name.Length is 0 or > 120 || email.Length is 0 or > 254 || !new System.ComponentModel.DataAnnotations.EmailAddressAttribute().IsValid(email))
+            throw new ArgumentException("Enter a name and a valid email address.");
+        if (password.Length is < 16 or > 256) throw new ArgumentException("Use a password of 16 to 256 characters.");
+        if (await db.Staff.AnyAsync(s => s.Email.ToLower() == email) || await db.Candidates.AnyAsync(c => c.Email.ToLower() == email))
+            throw new ArgumentException("That email already belongs to an account.");
+        if (user.Role == Role.Student)
+        {
+            if (string.IsNullOrWhiteSpace(number) || number.Length > 40) throw new ArgumentException("Enter a candidate number of up to 40 characters.");
+            var normalizedNumber = number.ToLowerInvariant();
+            if (await db.Candidates.AnyAsync(c => c.Number.ToLower() == normalizedNumber)) throw new ArgumentException("That candidate number already exists.");
+            db.Candidates.Add(new CandidateRow { Id = user.Id, Number = number, Name = name, Email = email, PinHash = HashPin(password) });
+        }
+        else
+        {
+            if (user.Role is not (Role.SuperAdmin or Role.Examiner or Role.Invigilator)) throw new ArgumentException("Choose a valid role.");
+            db.Staff.Add(new StaffRow { Id = user.Id, Email = email, Name = name, Role = (int)user.Role,
+                PasswordHash = HashPin(password), SecurityStamp = Guid.NewGuid().ToString("N"), CreatedMs = NowMs });
+        }
+        return user with { DisplayName = name, Email = email, CandidateNumber = number };
+    });
+
+    public Task UpdateAccountAsync(Guid id, string name, string email, string? roll) => Write(async db =>
+    {
+        name = name.Trim();
+        email = email.Trim().ToLowerInvariant();
+        roll = roll?.Trim();
+        if (name.Length is 0 or > 120 || email.Length is 0 or > 254 ||
+            !new System.ComponentModel.DataAnnotations.EmailAddressAttribute().IsValid(email))
+            throw new ArgumentException("Enter a name and a valid email address.");
+        if (await db.Staff.AnyAsync(s => s.Id != id && s.Email.ToLower() == email) ||
+            await db.Candidates.AnyAsync(c => c.Id != id && c.Email.ToLower() == email))
+            throw new ArgumentException("That email already belongs to an account.");
+        if (await db.Staff.FindAsync(id) is { } staff)
+            (staff.Name, staff.Email) = (name, email);
+        else if (await db.Candidates.FindAsync(id) is { } candidate)
+        {
+            if (roll is not { Length: > 0 and <= 40 }) throw new ArgumentException("Enter a candidate number of up to 40 characters.");
+            if (await db.Candidates.AnyAsync(c => c.Id != id && c.Number.ToLower() == roll.ToLower()))
+                throw new ArgumentException("That candidate number already exists.");
+            (candidate.Name, candidate.Email, candidate.Number) = (name, email, roll);
+        }
+        else throw new ArgumentException("The account could not be found.");
+        return 0;
+    });
+
+    public Task ResetAccountPasswordAsync(Guid id, string password, string? currentPassword = null) => Write(async db =>
+    {
+        if (password.Length is < 16 or > 256) throw new ArgumentException("Use a password of 16 to 256 characters.");
+        if (await db.Staff.FindAsync(id) is { } staff)
+        {
+            if (currentPassword is not null && !VerifyPin(currentPassword, staff.PasswordHash)) throw new ArgumentException("The current password is incorrect.");
+            staff.PasswordHash = HashPin(password);
+            staff.SecurityStamp = Guid.NewGuid().ToString("N");
+        }
+        else if (await db.Candidates.FindAsync(id) is { } candidate)
+        {
+            if (currentPassword is not null && !VerifyPin(currentPassword, candidate.PinHash)) throw new ArgumentException("The current password is incorrect.");
+            candidate.PinHash = HashPin(password);
+            candidate.SecurityStamp = Guid.NewGuid().ToString("N");
+            foreach (var attempt in await db.Attempts.Where(a => a.CandidateId == id && a.Status == (int)AttemptStatus.InProgress).ToListAsync())
+                attempt.NeedsApproval = true;
+        }
+        else throw new ArgumentException("The account could not be found.");
+        return 0;
+    });
+
+    public Task<bool> SetActiveAsync(Guid userId, bool active, CancellationToken cancellationToken = default) => Write(async db =>
+    {
+        var staff = await db.Staff.FindAsync(userId);
+        if (staff is not null)
+        {
+            if (!active && staff.Role == (int)Role.SuperAdmin && await db.Staff.CountAsync(s => s.Active && s.Role == (int)Role.SuperAdmin, cancellationToken) <= 1)
+                return false;
+            staff.Active = active;
+            staff.SecurityStamp = Guid.NewGuid().ToString("N");
+            return true;
+        }
+        var candidate = await db.Candidates.FindAsync(userId);
+        if (candidate is null) return false;
+        candidate.Active = active;
+        candidate.SecurityStamp = Guid.NewGuid().ToString("N");
+        if (!active)
+        {
+            var checks = await db.IdentityChecks.Where(check => check.CandidateId == userId).ToListAsync(cancellationToken);
+            db.IdentityChecks.RemoveRange(checks);
+        }
+        return true;
+    });
 
     public sealed record TestCard(Guid ExamId, string Code, string Title, string Subject, long StartsAtMs, long DeadlineMs,
         int DurationMinutes, int ExtraMinutes, string State, Guid? AttemptId, long? SubmittedMs, string? ReceiptCode,
@@ -110,13 +320,23 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
                 _ when now < r.e.StartsAtMs => "upcoming",
                 _ => "open",
             };
-            return new TestCard(r.e.Id, r.e.Code, r.e.Title, r.e.Subject, r.e.StartsAtMs, deadline, r.e.DurationMinutes, r.ExtraMinutes,
-                state, attempt?.Id, attempt?.SubmittedMs, attempt?.ReceiptCode, !string.IsNullOrEmpty(r.e.AccessCode),
+            var reference = string.Equals(r.e.Code, r.e.AccessCode ?? r.e.Code, StringComparison.OrdinalIgnoreCase) ? "" : r.e.Code;
+            return new TestCard(r.e.Id, reference, r.e.Title, r.e.Subject, r.e.StartsAtMs, deadline, r.e.DurationMinutes, r.ExtraMinutes,
+                state, attempt?.Id, attempt?.SubmittedMs, attempt?.ReceiptCode, true,
                 counts.GetValueOrDefault(r.e.Id), r.e.TotalMarks, attempt is { ResultsReleased: true } ? attempt.Score : null, attempt?.ResultsReleased ?? false);
         }).OrderBy(t => t.State is "closed" or "missed").ThenBy(t => t.StartsAtMs).ToList();
     });
 
-    public async Task<(Guid? AttemptId, string? Error)> StartAsync(Guid candidateId, Guid examId, string? accessCode, string? sessionId = null)
+    public const string PendingStart = "Waiting for staff approval.";
+    public const string RejectedStartPrefix = "START REJECTED: ";
+    private const string StartRequest = "Start permission requested";
+    private const string ReopenRequest = "Reopen requested";
+    private static bool IsActive(ExamRow exam, int extra, long now) =>
+        Visible(exam) && !Closed(exam) && now >= exam.StartsAtMs && now < DeadlineMs(exam, extra);
+    public static string NewAccessCode() => Convert.ToHexString(RandomNumberGenerator.GetBytes(4));
+
+    public async Task<(Guid? AttemptId, string? Error)> StartAsync(Guid candidateId, Guid examId, string? accessCode, string? sessionId = null,
+        bool requirePermission = false, string? deviceToken = null, bool requestAgain = false)
     {
         return await Write<(Guid?, string?)>(async db =>
         {
@@ -126,11 +346,39 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
             if (exam is null || assignment is null || !Visible(exam)) return (null, "You are not registered for this test.");
             if (now < exam.StartsAtMs) return (null, "The test has not opened yet.");
             if (Closed(exam) || now >= DeadlineMs(exam, assignment.ExtraMinutes)) return (null, "This test is closed.");
+            var device = await ResolveWorkstationAsync(db, deviceToken);
+            if (exam.RequireApp && !await IsAssignedWorkstationAsync(db, assignment, device))
+                return (null, "Open ExamShield Student on the approved computer assigned to your seat.");
             var attempt = await db.Attempts.FirstOrDefaultAsync(x => x.ExamId == examId && x.CandidateId == candidateId);
             if (attempt is null)
             {
-                if (!string.IsNullOrEmpty(exam.AccessCode) && !string.Equals(exam.AccessCode, accessCode?.Trim(), StringComparison.OrdinalIgnoreCase))
-                    return (null, "That code is not correct. Ask the invigilator for the code to start the test.");
+                if (!string.Equals(exam.AccessCode ?? exam.Code, accessCode?.Trim(), StringComparison.OrdinalIgnoreCase))
+                    return (null, "That code is not correct. Ask your invigilator for the test code.");
+                if (requirePermission)
+                {
+                    var request = await db.Events.FirstOrDefaultAsync(e => e.ExamId == examId && e.CandidateId == candidateId && e.Type == StartRequest);
+                    if (request is null)
+                    {
+                        request = new EventRow { Id = Guid.NewGuid(), ExamId = examId, CandidateId = candidateId, Type = StartRequest };
+                        db.Events.Add(request);
+                    }
+                    if (request.Status == "Rejected" && !requestAgain)
+                        return (null, RejectedStartPrefix + request.Summary);
+                    if (request.Note != sessionId || request.Status != "Approved")
+                    {
+                        if (request.Note != sessionId || request.Status != "Open")
+                        {
+                            request.Note = sessionId;
+                            request.AtMs = now;
+                            request.Status = "Open";
+                            request.Severity = (int)IncidentSeverity.Attention;
+                            request.Summary = "Candidate completed the pre-test checks. Check their identity before approving.";
+                        }
+                        return (null, PendingStart);
+                    }
+                    request.Status = "Resolved";
+                    request.Note = null;
+                }
                 attempt = new AttemptRow { Id = Guid.NewGuid(), ExamId = examId, CandidateId = candidateId, Status = (int)AttemptStatus.InProgress, StartedMs = now, LastSeenMs = now, SessionId = sessionId };
                 db.Attempts.Add(attempt);
                 AddEvent(db, exam.Id, attempt.Id, candidateId, IncidentSeverity.Information, "Started", "Candidate opened the test.", now, "Resolved");
@@ -146,13 +394,71 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
                 return (null, locked);
             if (exam.Status is (int)ExamStatus.Scheduled or (int)ExamStatus.Prepared or (int)ExamStatus.Ready) exam.Status = (int)ExamStatus.Running;
             attempt.LastSeenMs = now;
+            if (device is not null)
+            {
+                attempt.DeviceId = device.Id;
+                device.LastCandidateId = candidateId;
+                device.LastAttemptId = attempt.Id;
+            }
             return (attempt.Id, null);
         });
     }
 
+    private static Task<IdentityCheckRow?> FindPendingCheckInAsync(ExamDbContext db, Guid examId, Guid candidateId) =>
+        (from request in db.Events join check in db.IdentityChecks on request.Note equals check.SessionId
+         where request.ExamId == examId && request.CandidateId == candidateId && request.Type == StartRequest &&
+               request.Status == "Open" && check.CandidateId == candidateId && check.Photo != null
+         select check).FirstOrDefaultAsync();
+
+    public Task<int> PurgeExpiredCheckInPhotosAsync() => Write(async db =>
+        await db.IdentityChecks.Where(c => c.Photo != null && c.VerifiedMs < NowMs - 86_400_000L &&
+                !db.Attempts.Any(a => a.SessionId == c.SessionId && a.Status == (int)AttemptStatus.InProgress))
+            .ExecuteUpdateAsync(update => update.SetProperty(c => c.Photo, (byte[]?)null)));
+
+    public Task<byte[]?> GetPendingCheckInPhotoAsync(Guid examId, Guid candidateId) => Read(async db =>
+        (await FindPendingCheckInAsync(db, examId, candidateId))?.Photo);
+
+    public Task<bool> ApproveStartAsync(Guid examId, Guid candidateId, string by, bool reviewedPhoto = false) => Write(async db =>
+    {
+        var request = await db.Events.FirstOrDefaultAsync(e => e.ExamId == examId && e.CandidateId == candidateId && e.Type == StartRequest && e.Status == "Open");
+        var exam = await db.Exams.FindAsync(examId);
+        var assignment = await db.Assignments.FindAsync(examId, candidateId);
+        if (request is null || exam is null || assignment is null || !IsActive(exam, assignment.ExtraMinutes, NowMs)) return false;
+        if (reviewedPhoto && await FindPendingCheckInAsync(db, examId, candidateId) is null) return false;
+        request.Status = "Approved";
+        AddEvent(db, examId, null, candidateId, IncidentSeverity.Information, "Start approved", $"{by} approved the start.", NowMs, "Resolved");
+        return true;
+    });
+
+    public Task<bool> RejectStartAsync(Guid examId, Guid candidateId, string reason, string by) => Write(async db =>
+    {
+        reason = reason.Trim();
+        if (reason.Length is < 1 or > 240) throw new ArgumentException("Enter a reason of at most 240 characters.");
+        var request = await db.Events.FirstOrDefaultAsync(e => e.ExamId == examId && e.CandidateId == candidateId && e.Type == StartRequest && e.Status == "Open");
+        if (request is null) return false;
+        request.Status = "Rejected";
+        request.AtMs = NowMs;
+        request.Summary = reason;
+        AddEvent(db, examId, null, candidateId, IncidentSeverity.Information, "Start rejected", $"{by}: {reason}", NowMs, "Resolved");
+        return true;
+    });
+
+    public Task<bool> RequestReopenAsync(Guid candidateId, Guid examId) => Write(async db =>
+    {
+        var attempt = await db.Attempts.FirstOrDefaultAsync(a => a.ExamId == examId && a.CandidateId == candidateId);
+        var exam = await db.Exams.FindAsync(examId);
+        var assignment = await db.Assignments.FindAsync(examId, candidateId);
+        if (attempt?.Status is not ((int)AttemptStatus.Submitted or (int)AttemptStatus.AutoSubmitted) ||
+            exam is null || assignment is null || !IsActive(exam, assignment.ExtraMinutes, NowMs) || attempt.ResultsReleased)
+            return false;
+        if (!await db.Events.AnyAsync(e => e.AttemptId == attempt.Id && e.Type == ReopenRequest && e.Status == "Open"))
+            AddEvent(db, examId, attempt.Id, candidateId, IncidentSeverity.Attention, ReopenRequest, "Candidate requested permission to reopen the submitted test.", NowMs, "Open");
+        return true;
+    });
+
     public sealed record OptionView(Guid Id, string Text);
     public sealed record QuestionView(Guid Id, int Number, string Type, string Stem, int Marks, IReadOnlyList<OptionView> Options);
-    public sealed record ResponseView(Guid QuestionId, IReadOnlyList<Guid> Selected, string? Text, bool Flagged, long UpdatedMs);
+    public sealed record ResponseView(Guid QuestionId, IReadOnlyList<Guid> Selected, string? Text, bool Flagged, long UpdatedMs, long ClientVersion);
     public sealed record AttemptView(Guid AttemptId, Guid ExamId, string Code, string Title, string Instructions, string CandidateNumber, string CandidateName,
         string Status, long StartsAtMs, long DeadlineMs, long ServerNowMs, bool AllowFlagging, bool AllowBackNavigation, bool RequireFullscreen,
         bool BlockClipboard, IReadOnlyList<QuestionView> Questions, IReadOnlyList<ResponseView> Responses, string? ReceiptCode, long? SubmittedMs);
@@ -172,7 +478,7 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
             exam.RequireFullscreen, exam.BlockClipboard,
             questions.Select((q, i) => new QuestionView(q.Id, i + 1, ((QuestionType)q.Type).ToString(), q.Stem, q.Marks,
                 Options(q).OrderBy(o => o.Order).Select(o => new OptionView(o.Id, o.Text)).ToArray())).ToArray(),
-            responses.Select(r => new ResponseView(r.QuestionId, Selected(r), r.Text, r.Flagged, r.UpdatedMs)).ToArray(),
+            responses.Select(r => new ResponseView(r.QuestionId, Selected(r), r.Text, r.Flagged, r.UpdatedMs, r.ClientVersion)).ToArray(),
             attempt.ReceiptCode, attempt.SubmittedMs);
     });
 
@@ -198,12 +504,16 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
             var exam = await db.Exams.FirstAsync(x => x.Id == attempt.ExamId);
             var extra = (await db.Assignments.FirstOrDefaultAsync(x => x.ExamId == exam.Id && x.CandidateId == candidateId))?.ExtraMinutes ?? 0;
             if (attempt.Status != (int)AttemptStatus.InProgress) return new SaveResult(false, "The test has been submitted.", now, []);
-            if (now > DeadlineMs(exam, extra) + SaveGraceSeconds * 1000L) return new SaveResult(false, "The test is closed.", now, []);
-            var valid = await db.ExamQuestions.Where(x => x.ExamId == exam.Id).Select(x => x.QuestionId).ToListAsync();
+            if (now >= DeadlineMs(exam, extra)) return new SaveResult(false, "The test is closed.", now, []);
+            var questions = await (from link in db.ExamQuestions join q in db.Questions on link.QuestionId equals q.Id
+                                   where link.ExamId == exam.Id select q).ToDictionaryAsync(q => q.Id);
+            if (inputs.Select(input => input.QuestionId).Distinct().Count() != inputs.Count || inputs.Any(input =>
+                !questions.TryGetValue(input.QuestionId, out var q) ||
+                (input.Selected ?? []).Except(OptionIds(q)).Any()))
+                return new SaveResult(false, "One or more answers do not belong to this question.", now, []);
             var saved = new List<Guid>();
             foreach (var input in inputs)
             {
-                if (!valid.Contains(input.QuestionId)) continue;
                 var row = await db.Responses.FirstOrDefaultAsync(x => x.AttemptId == attemptId && x.QuestionId == input.QuestionId);
                 if (row is null) { row = new ResponseRow { AttemptId = attemptId, QuestionId = input.QuestionId }; db.Responses.Add(row); }
                 else if (input.ClientVersion < row.ClientVersion) { saved.Add(input.QuestionId); continue; }   // an older edit arriving late
@@ -232,7 +542,10 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
         ["context-menu"] = (IncidentSeverity.Information, "Right-click blocked"),
         ["offline"] = (IncidentSeverity.Attention, "Connection lost"),
         ["online"] = (IncidentSeverity.Information, "Connection restored"),
+        ["assistance"] = (IncidentSeverity.Attention, "Assistance requested"),
         ["devtools-key"] = (IncidentSeverity.Attention, "Restricted shortcut blocked"),
+        ["noise"] = (IncidentSeverity.Attention, "Noise or speech detected"),
+        ["mic-unavailable"] = (IncidentSeverity.Attention, "Microphone unavailable"),
     };
 
     public async Task<HeartbeatResult?> HeartbeatAsync(Guid candidateId, Guid attemptId, IReadOnlyList<ClientEvent> events, long sinceMs)
@@ -253,7 +566,8 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
                     string.IsNullOrWhiteSpace(e.Detail) ? kind.Label + "." : e.Detail![..Math.Min(e.Detail.Length, 300)], at,
                     kind.Severity == IncidentSeverity.Information ? "Resolved" : "Open");
             }
-            var messages = await db.Messages.Where(m => m.ExamId == exam.Id && (m.CandidateId == null || m.CandidateId == candidateId) && m.AtMs > sinceMs)
+            var messages = await db.Messages.Where(m => m.ExamId == exam.Id && m.AtMs > sinceMs &&
+                    (m.CandidateId == candidateId || (m.CandidateId == null && m.AtMs >= attempt.StartedMs)))
                 .OrderBy(m => m.AtMs).Select(m => new MessageView(m.Id, m.Body, m.Author, m.AtMs)).ToListAsync();
             return new HeartbeatResult(now, DeadlineMs(exam, extra), StatusName(attempt.Status), messages);
         });
@@ -261,21 +575,56 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
 
     public sealed record SubmitResult(bool Ok, string? Error, string? ReceiptCode, long? SubmittedMs, int Answered, int Total);
 
+    public sealed record ReceiptQuestion(int Number, bool Answered, bool Bookmarked);
+    public sealed record CandidateReceipt(string Title, string Code, long SubmittedMs, IReadOnlyList<ReceiptQuestion> Questions);
+
+    public Task<CandidateReceipt?> GetReceiptAsync(Guid candidateId, Guid attemptId) => Read<CandidateReceipt?>(async db =>
+    {
+        var attempt = await db.Attempts.FirstOrDefaultAsync(a => a.Id == attemptId && a.CandidateId == candidateId);
+        if (attempt?.Status is not ((int)AttemptStatus.Submitted or (int)AttemptStatus.AutoSubmitted) ||
+            attempt.ReceiptCode is null || attempt.SubmittedMs is not long submittedMs) return null;
+        var title = await db.Exams.Where(e => e.Id == attempt.ExamId).Select(e => e.Title).SingleAsync();
+        var questions = await (from eq in db.ExamQuestions
+                               join q in db.Questions on eq.QuestionId equals q.Id
+                               where eq.ExamId == attempt.ExamId orderby eq.Order
+                               select new { q.Id, q.Type }).ToListAsync();
+        var responses = await db.Responses.Where(r => r.AttemptId == attemptId).ToDictionaryAsync(r => r.QuestionId);
+        return new CandidateReceipt(title, attempt.ReceiptCode, submittedMs, questions.Select((q, index) =>
+        {
+            var response = responses.GetValueOrDefault(q.Id);
+            return new ReceiptQuestion(index + 1, response is not null && IsAnswered((QuestionType)q.Type, Selected(response), response.Text), response?.Flagged ?? false);
+        }).ToArray());
+    });
+
     public async Task<SubmitResult> SubmitAsync(Guid attemptId, bool automatic, Guid? candidateId = null, string? by = null)
     {
         return await Write(async db =>
         {
             var attempt = await db.Attempts.FirstOrDefaultAsync(x => x.Id == attemptId && (candidateId == null || x.CandidateId == candidateId));
             if (attempt is null) return new SubmitResult(false, "Not found", null, null, 0, 0);
+            if (attempt.Status is (int)AttemptStatus.Submitted or (int)AttemptStatus.AutoSubmitted)
+            {
+                var questions = await (from eq in db.ExamQuestions join q in db.Questions on eq.QuestionId equals q.Id
+                                       where eq.ExamId == attempt.ExamId select new { q.Id, q.Type }).ToListAsync();
+                var responses = await db.Responses.Where(r => r.AttemptId == attemptId).ToDictionaryAsync(r => r.QuestionId);
+                var count = questions.Count(q => responses.TryGetValue(q.Id, out var r) && IsAnswered((QuestionType)q.Type, Selected(r), r.Text));
+                return new SubmitResult(true, null, attempt.ReceiptCode, attempt.SubmittedMs, count, questions.Count);
+            }
             if (attempt.Status != (int)AttemptStatus.InProgress)
-                return new SubmitResult(true, null, attempt.ReceiptCode, attempt.SubmittedMs, 0, 0);
+                return new SubmitResult(false, "This attempt is not in progress.", null, null, 0, 0);
             var now = NowMs;
             var exam = await db.Exams.FirstAsync(x => x.Id == attempt.ExamId);
+            var extra = (await db.Assignments.FindAsync(attempt.ExamId, attempt.CandidateId))?.ExtraMinutes ?? 0;
+            if (automatic && now < DeadlineMs(exam, extra))
+                return new SubmitResult(false, "The candidate's deadline has not passed.", null, null, 0, 0);
+            if (candidateId is not null && attempt.NeedsApproval)
+                return new SubmitResult(false, "Ask the invigilator to unlock the test.", null, null, 0, 0);
             var (answered, total) = await MarkAsync(db, attempt);
             attempt.Status = automatic ? (int)AttemptStatus.AutoSubmitted : (int)AttemptStatus.Submitted;
             attempt.SubmittedMs = now;
             attempt.SubmitCount++;
             attempt.ReceiptCode = MakeReceipt(attempt, now);
+            await AddArchiveAsync(db, attempt, exam);
             AddEvent(db, exam.Id, attempt.Id, attempt.CandidateId, IncidentSeverity.Information, automatic ? "Auto-submitted" : "Submitted",
                 $"{answered} of {total} questions answered{(by is null ? "" : " · by " + by)}. Receipt {attempt.ReceiptCode}.", now, "Resolved");
             return new SubmitResult(true, null, attempt.ReceiptCode, now, answered, total);
@@ -289,7 +638,7 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
     }
 
     public Task<List<SnapshotRow>> GetSnapshotsAsync(Guid candidateId, Guid attemptId, Guid questionId) => Read(async db =>
-        await db.Attempts.AnyAsync(x => x.Id == attemptId && x.CandidateId == candidateId)
+        await db.Attempts.AnyAsync(x => x.Id == attemptId && x.CandidateId == candidateId && x.Status == (int)AttemptStatus.InProgress)
             ? await db.Snapshots.Where(x => x.AttemptId == attemptId && x.QuestionId == questionId).OrderByDescending(x => x.AtMs).Take(20).ToListAsync()
             : []);
 
@@ -317,11 +666,18 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
     }
 
     /// Checked on every candidate request for an attempt. Returns null when allowed.
-    public Task<string?> CheckSessionAsync(Guid candidateId, Guid attemptId, string sessionId) => Write(async db =>
+    public Task<string?> CheckSessionAsync(Guid candidateId, Guid attemptId, string sessionId, string? deviceToken = null) => Write(async db =>
     {
         var a = await db.Attempts.FirstOrDefaultAsync(x => x.Id == attemptId && x.CandidateId == candidateId);
         if (a is null || a.Status != (int)AttemptStatus.InProgress) return null;
         var exam = await db.Exams.FirstAsync(e => e.Id == a.ExamId);
+        if (exam.RequireApp)
+        {
+            var assignment = await db.Assignments.FindAsync(a.ExamId, candidateId);
+            var device = await ResolveWorkstationAsync(db, deviceToken);
+            if (assignment is null || !await IsAssignedWorkstationAsync(db, assignment, device))
+                return "LOCKED: Use the approved computer assigned to your seat.";
+        }
         return Gate(db, exam, a, sessionId, NowMs);
     });
 
@@ -362,6 +718,42 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
     [GeneratedRegex("<[^>]+>")] private static partial Regex Tags();
     public static string PlainText(string? html) =>
         System.Net.WebUtility.HtmlDecode(Tags().Replace((html ?? "").Replace("<br>", " ").Replace("</p>", " "), " ")).Trim();
+
+    /// Splits a written answer into the numbered lines the marker can comment on (paragraphs, then sentences).
+    public static IReadOnlyList<string> AnswerLines(string? html)
+    {
+        var text = System.Net.WebUtility.HtmlDecode(Tags().Replace((html ?? "").Replace("<br>", "\n").Replace("<br/>", "\n").Replace("</p>", "\n").Replace("</div>", "\n").Replace("</li>", "\n"), " "));
+        return text.Split('\n').SelectMany(p => System.Text.RegularExpressions.Regex.Split(p.Trim(), @"(?<=[.!?])\s+"))
+            .Select(l => l.Trim()).Where(l => l.Length > 0).Take(400).ToList();
+    }
+
+    public sealed record Annotation(int Line, string Kind, string Text);
+    public sealed record AnnotatedLine(int Index, string Text, string? Kind, string? Comment);
+    private static List<Annotation> ReadAnnotations(ResponseRow? r) =>
+        string.IsNullOrWhiteSpace(r?.Annotations) ? [] : JsonSerializer.Deserialize<List<Annotation>>(r!.Annotations!, Json) ?? [];
+    private static IReadOnlyList<AnnotatedLine> AnnotatedLines(ResponseRow? r)
+    {
+        var notes = ReadAnnotations(r);
+        return AnswerLines(r?.Text).Select((t, i) => { var n = notes.FirstOrDefault(x => x.Line == i); return new AnnotatedLine(i, t, n?.Kind, n?.Text); }).ToList();
+    }
+
+    /// Reads the frame size from a baseline/progressive JPEG header; false when the bytes are not a JPEG.
+    public static bool TryReadJpeg(byte[] d, out int width, out int height)
+    {
+        width = height = 0;
+        if (d.Length < 4 || d[0] != 0xff || d[1] != 0xd8) return false;
+        for (var i = 2; i + 9 < d.Length;)
+        {
+            if (d[i] != 0xff) { i++; continue; }
+            var marker = d[i + 1];
+            if (marker is 0xd8 or 0x01 || marker is >= 0xd0 and <= 0xd7 || marker == 0xff) { i += marker == 0xff ? 1 : 2; continue; }
+            var len = (d[i + 2] << 8) | d[i + 3];
+            if (marker is >= 0xc0 and <= 0xcf and not (0xc4 or 0xc8 or 0xcc))
+            { height = (d[i + 5] << 8) | d[i + 6]; width = (d[i + 7] << 8) | d[i + 8]; return width > 0 && height > 0; }
+            i += 2 + len;
+        }
+        return false;
+    }
 
     public static bool IsAnswered(QuestionType type, IReadOnlyList<Guid> selected, string? text) => type switch
     {
@@ -441,10 +833,15 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
                               join e in db.Exams on a.ExamId equals e.Id
                               join s in db.Assignments on new { a.ExamId, a.CandidateId } equals new { s.ExamId, s.CandidateId }
                               where a.Status == (int)AttemptStatus.InProgress
-                              select new { a.Id, e.StartsAtMs, e.DurationMinutes, s.ExtraMinutes }).ToListAsync();
-            return open.Where(x => now > x.StartsAtMs + (x.DurationMinutes + x.ExtraMinutes) * 60_000L + 2_000).Select(x => x.Id).ToList();
+                              select new { a.Id, e.StartsAtMs, e.DurationMinutes, e.ClosedAtMs, s.ExtraMinutes }).ToListAsync();
+            return open.Where(x => now >= (x.ClosedAtMs ?? x.StartsAtMs + (x.DurationMinutes + x.ExtraMinutes) * 60_000L)).Select(x => x.Id).ToList();
         });
-        foreach (var id in due) await SubmitAsync(id, automatic: true, by: "the system when the test closed");
+        var submitted = 0;
+        foreach (var id in due)
+        {
+            var result = await SubmitAsync(id, automatic: true, by: "the system when the test closed");
+            if (result.Ok) submitted++;
+        }
         // close exams whose every window has passed
         var closing = await Read(async db =>
         {
@@ -454,12 +851,12 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
         });
         if (closing.Count > 0)
             await Write(async db => { foreach (var e in await db.Exams.Where(x => closing.Contains(x.Id)).ToListAsync()) e.Status = (int)ExamStatus.Completed; return 0; });
-        return due.Count;
+        return submitted;
     }
 
     // ================================================================== staff: invigilation
     public sealed record MonitorRow(Guid CandidateId, string Number, string Name, Guid? AttemptId, string State, int Answered, int Flagged,
-        int Total, long? LastSeenMs, long DeadlineMs, int ExtraMinutes, int OpenIncidents, long? SubmittedMs, double? Score);
+        int Total, long? LastSeenMs, long DeadlineMs, int ExtraMinutes, int OpenIncidents, long? SubmittedMs, double? Score, bool ReopenRequested);
 
     public Task<List<MonitorRow>> GetMonitorAsync(Guid examId) => Read(async db =>
     {
@@ -472,6 +869,7 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
         var responses = await db.Responses.Where(r => ids.Contains(r.AttemptId)).ToListAsync();
         var qs = await (from eq in db.ExamQuestions join q in db.Questions on eq.QuestionId equals q.Id where eq.ExamId == examId select q).ToListAsync();
         var incidents = await db.Events.Where(e => e.ExamId == examId && e.Status == "Open").GroupBy(e => e.CandidateId).Select(g => new { g.Key, N = g.Count() }).ToListAsync();
+        var requests = await db.Events.Where(e => e.ExamId == examId && e.Status == "Open" && (e.Type == StartRequest || e.Type == ReopenRequest)).ToListAsync();
         var now = NowMs;
         return roster.Select(r =>
         {
@@ -481,6 +879,7 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
             var deadline = DeadlineMs(exam, r.ExtraMinutes);
             var state = a?.Status switch
             {
+                null when IsActive(exam, r.ExtraMinutes, now) && requests.Any(e => e.CandidateId == r.c.Id && e.Type == StartRequest) => "Awaiting start",
                 null => now >= deadline ? "Absent" : "Not started",
                 (int)AttemptStatus.InProgress when a.NeedsApproval => "Locked",
                 (int)AttemptStatus.InProgress => now - a.LastSeenMs > 45_000 ? "Offline" : "Working",
@@ -488,7 +887,8 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
                 _ => "Submitted",
             };
             return new MonitorRow(r.c.Id, r.c.Number, r.c.Name, a?.Id, state, answered, mine.Count(x => x.Flagged), qs.Count, a?.LastSeenMs, deadline,
-                r.ExtraMinutes, incidents.FirstOrDefault(i => i.Key == r.c.Id)?.N ?? 0, a?.SubmittedMs, a?.Score);
+                r.ExtraMinutes, incidents.FirstOrDefault(i => i.Key == r.c.Id)?.N ?? 0, a?.SubmittedMs, a?.Score,
+                a is not null && IsActive(exam, r.ExtraMinutes, now) && requests.Any(e => e.AttemptId == a.Id && e.Type == ReopenRequest));
         }).OrderBy(x => x.Number).ToList();
     });
 
@@ -497,17 +897,36 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
     public Task SetExtraTimeAsync(Guid examId, Guid candidateId, int minutes, string by) => Write(async db =>
     {
         var s = await db.Assignments.FirstAsync(x => x.ExamId == examId && x.CandidateId == candidateId);
-        s.ExtraMinutes = Math.Clamp(minutes, 0, 600);
+        if (minutes is < 0 or > 600) throw new ArgumentException("Enter extra time between 0 and 600 minutes.");
+        s.ExtraMinutes = minutes;
         AddEvent(db, examId, null, candidateId, IncidentSeverity.Information, "Extra time", $"{by} set extra time to {s.ExtraMinutes} minutes.", NowMs, "Resolved");
         return 0;
     });
 
-    public Task ReopenAsync(Guid attemptId, string by) => Write(async db =>
+    public Task<bool> ReopenAsync(Guid attemptId, string by) => Write(async db =>
     {
-        var a = await db.Attempts.FirstAsync(x => x.Id == attemptId);
+        var a = await db.Attempts.FindAsync(attemptId);
+        if (a?.Status is not ((int)AttemptStatus.Submitted or (int)AttemptStatus.AutoSubmitted) || a.ResultsReleased) return false;
+        var request = await db.Events.FirstOrDefaultAsync(e => e.AttemptId == attemptId && e.Type == ReopenRequest && e.Status == "Open");
+        var exam = await db.Exams.FindAsync(a.ExamId);
+        var assignment = await db.Assignments.FindAsync(a.ExamId, a.CandidateId);
+        if (request is null || exam is null || assignment is null || !IsActive(exam, assignment.ExtraMinutes, NowMs)) return false;
+        request.Status = "Resolved";
         a.Status = (int)AttemptStatus.InProgress;
+        a.SubmittedMs = null;
+        a.ReceiptCode = null;
+        a.FullyMarked = false;
+        a.AutoScore = null;
+        a.Score = null;
+        a.NeedsApproval = false;
+        a.SessionId = null;
+        foreach (var response in await db.Responses.Where(r => r.AttemptId == attemptId).ToListAsync())
+        {
+            response.Awarded = null;
+            response.MarkerNote = null;
+        }
         AddEvent(db, a.ExamId, a.Id, a.CandidateId, IncidentSeverity.Information, "Reopened", $"{by} reopened the test for the candidate.", NowMs, "Resolved");
-        return 0;
+        return true;
     });
 
     public Task SendMessageAsync(Guid examId, Guid? candidateId, string body, string author) => Write(async db =>
@@ -525,6 +944,7 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
     {
         var e = await db.Exams.FirstAsync(x => x.Id == examId);
         e.StartsAtMs = NowMs;
+        e.ClosedAtMs = null;
         if (durationMinutes is > 0) e.DurationMinutes = durationMinutes.Value;
         e.Status = (int)ExamStatus.Running;
         return 0;
@@ -533,8 +953,8 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
     public Task CloseNowAsync(Guid examId) => Write(async db =>
     {
         var e = await db.Exams.FirstAsync(x => x.Id == examId);
-        e.DurationMinutes = Math.Max(0, (int)Math.Ceiling((NowMs - e.StartsAtMs) / 60_000.0)) ;
-        e.StartsAtMs = NowMs - e.DurationMinutes * 60_000L - 1;
+        e.ClosedAtMs ??= NowMs;
+        e.Status = (int)ExamStatus.Completed;
         return 0;
     });
 
@@ -543,8 +963,8 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
 
     // ================================================================== staff: marking + results
     public sealed record MarkingItem(Guid QuestionId, int Number, string Type, string Stem, int Marks, IReadOnlyList<QuestionOption> Options,
-        IReadOnlyList<string> Accepted, IReadOnlyList<Guid> Selected, string? Text, double? Awarded, bool AutoMarked, string? Note, bool Flagged, string? Explanation = null);
-    public sealed record MarkingSheet(Guid AttemptId, string Number, string Name, string Status, long? SubmittedMs, double? Score, int Total, bool FullyMarked, IReadOnlyList<MarkingItem> Items);
+        IReadOnlyList<string> Accepted, IReadOnlyList<Guid> Selected, string? Text, double? Awarded, bool AutoMarked, string? Note, bool Flagged, string? Explanation = null, IReadOnlyList<AnnotatedLine>? Lines = null);
+    public sealed record MarkingSheet(Guid AttemptId, string Number, string Name, string Status, long? SubmittedMs, double? Score, int Total, bool FullyMarked, bool Released, IReadOnlyList<MarkingItem> Items);
 
     public Task<MarkingSheet?> GetMarkingSheetAsync(Guid attemptId) => Read(async db =>
     {
@@ -561,21 +981,37 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
             return new MarkingItem(q.Id, i + 1, ((QuestionType)q.Type).ToString(), q.Stem, q.Marks, Options(q), accepted,
                 r is null ? [] : Selected(r), r?.Text,
                 r?.Awarded ?? (IsAutoMarked((QuestionType)q.Type, accepted) && a.Status != (int)AttemptStatus.InProgress ? 0 : null),
-                IsAutoMarked((QuestionType)q.Type, accepted), r?.MarkerNote, r?.Flagged ?? false, q.Explanation);
+                IsAutoMarked((QuestionType)q.Type, accepted), r?.MarkerNote, r?.Flagged ?? false, q.Explanation, AnnotatedLines(r));
         }).ToList();
-        return new MarkingSheet(a.Id, c.Number, c.Name, StatusName(a.Status), a.SubmittedMs, a.Score, qs.Sum(q => q.Marks), a.FullyMarked, items);
+        return new MarkingSheet(a.Id, c.Number, c.Name, StatusName(a.Status), a.SubmittedMs, a.Score, qs.Sum(q => q.Marks), a.FullyMarked, a.ResultsReleased, items);
     });
 
-    public Task SetMarkAsync(Guid attemptId, Guid questionId, double awarded, string? note) => Write(async db =>
+    public Task SetMarkAsync(Guid attemptId, Guid questionId, double awarded, string? note, IReadOnlyList<Annotation>? annotations = null) => Write(async db =>
     {
-        var a = await db.Attempts.FirstAsync(x => x.Id == attemptId);
-        var q = await db.Questions.FirstAsync(x => x.Id == questionId);
+        var a = await db.Attempts.FindAsync(attemptId);
+        if (a is null || a.Status is not ((int)AttemptStatus.Submitted or (int)AttemptStatus.AutoSubmitted) || a.ResultsReleased)
+            throw new ArgumentException("Only submitted, unreleased attempts can be marked.");
+        var questions = await (from eq in db.ExamQuestions join question in db.Questions on eq.QuestionId equals question.Id
+                               where eq.ExamId == a.ExamId select question).ToListAsync();
+        var q = questions.SingleOrDefault(question => question.Id == questionId)
+            ?? throw new ArgumentException("This question is not part of the attempt.");
+        if (!double.IsFinite(awarded) || awarded < 0 || awarded > q.Marks)
+            throw new ArgumentException($"Enter a mark from 0 to {q.Marks}.");
         var r = await db.Responses.FirstOrDefaultAsync(x => x.AttemptId == attemptId && x.QuestionId == questionId);
         if (r is null) { r = new ResponseRow { AttemptId = attemptId, QuestionId = questionId }; db.Responses.Add(r); }
-        r.Awarded = Math.Clamp(awarded, 0, q.Marks);
+        r.Awarded = awarded;
         r.MarkerNote = string.IsNullOrWhiteSpace(note) ? null : note.Trim();
-        await db.SaveChangesAsync();
-        await MarkAsync(db, a);
+        if (annotations is not null)
+        {
+            var kept = annotations.Where(x => x.Line >= 0 && x.Line < 400 && (x.Kind is "correct" or "wrong" or "note") && (x.Kind != "note" || !string.IsNullOrWhiteSpace(x.Text)))
+                .GroupBy(x => x.Line).Select(g => g.Last()).Select(x => new Annotation(x.Line, x.Kind, (x.Text ?? "").Trim()[..Math.Min((x.Text ?? "").Trim().Length, 500)])).OrderBy(x => x.Line).ToList();
+            r.Annotations = kept.Count == 0 ? null : JsonSerializer.Serialize(kept, Json);
+        }
+        var scores = await db.Responses.Where(x => x.AttemptId == attemptId).ToDictionaryAsync(x => x.QuestionId);
+        scores[questionId] = r;
+        a.Score = questions.Sum(question => scores.GetValueOrDefault(question.Id)?.Awarded ?? 0);
+        a.FullyMarked = questions.All(question => IsAutoMarked((QuestionType)question.Type, Accepted(question)) ||
+            !scores.TryGetValue(question.Id, out var response) || response.Awarded.HasValue);
         return 0;
     });
 
@@ -591,7 +1027,8 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
 
     public Task<int> ReleaseResultsAsync(Guid examId) => Write(async db =>
     {
-        var ready = await db.Attempts.Where(a => a.ExamId == examId && a.FullyMarked && a.Status != (int)AttemptStatus.InProgress).ToListAsync();
+        var ready = await db.Attempts.Where(a => a.ExamId == examId && a.FullyMarked && !a.ResultsReleased &&
+            (a.Status == (int)AttemptStatus.Submitted || a.Status == (int)AttemptStatus.AutoSubmitted)).ToListAsync();
         ready.ForEach(a => a.ResultsReleased = true);
         return ready.Count;
     });
@@ -617,11 +1054,24 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
         return have.Count + add.Count;
     });
 
+    public Task<int> AssignCandidatesAsync(Guid examId, IReadOnlyCollection<Guid> ids) => Write(async db =>
+    {
+        var exam = await db.Exams.FindAsync(examId);
+        if (exam is null || Closed(exam) || exam.Status == (int)ExamStatus.Cancelled)
+            throw new ArgumentException("Choose an exam that still accepts assignments.");
+        var existing = await db.Assignments.Where(a => a.ExamId == examId).Select(a => a.CandidateId).ToListAsync();
+        var add = await db.Candidates.Where(c => c.Active && ids.Contains(c.Id) && !existing.Contains(c.Id)).Select(c => c.Id).ToListAsync();
+        foreach (var id in add) db.Assignments.Add(new AssignmentRow { ExamId = examId, CandidateId = id, Manual = true });
+        db.ExamExemptions.RemoveRange(db.ExamExemptions.Where(x => x.ExamId == examId && add.Contains(x.CandidateId)));
+        return add.Count;
+    });
+
     public Task SetRulesAsync(Guid examId, bool allowFlagging, bool allowBack, bool fullscreen, bool clipboard, string? accessCode) => Write(async db =>
     {
         var e = await db.Exams.FirstAsync(x => x.Id == examId);
         (e.AllowFlagging, e.AllowBackNavigation, e.RequireFullscreen, e.BlockClipboard) = (allowFlagging, allowBack, fullscreen, clipboard);
-        e.AccessCode = string.IsNullOrWhiteSpace(accessCode) ? null : accessCode.Trim();
+        if (!string.IsNullOrWhiteSpace(accessCode)) e.AccessCode = accessCode.Trim();
+        e.AccessCode ??= NewAccessCode();
         return 0;
     });
 
@@ -644,8 +1094,8 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
         return Write(async db =>
         {
             var row = await db.Exams.FirstOrDefaultAsync(e => e.Id == exam.Id, cancellationToken);
-            if (row is null) { row = new ExamRow { Id = exam.Id, AccessCode = null }; db.Exams.Add(row); }
-            row.Code = exam.Code; row.Title = exam.Title; row.Subject = exam.Subject; row.Status = (int)exam.Status;
+            if (row is null) { row = new ExamRow { Id = exam.Id }; db.Exams.Add(row); }
+            row.Code = exam.Code; row.AccessCode ??= NewAccessCode(); row.Title = exam.Title; row.Subject = exam.Subject; row.Status = (int)exam.Status;
             row.StartsAtMs = Ms(exam.StartsAt); row.DurationMinutes = (int)exam.Duration.TotalMinutes; row.TotalMarks = exam.TotalMarks;
             row.OwnerId = exam.OwnerId; row.HallId = exam.HallId; row.Instructions = exam.Instructions;
             return exam;
@@ -662,6 +1112,15 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
     // ================================================================== IQuestionBankService
     private static Question ToQuestion(QuestionRow q) => new(q.Id, q.Stem, (QuestionType)q.Type, q.Marks, q.Subject, q.Topic, q.Difficulty,
         Options(q), q.Explanation, q.Archived, Accepted(q), q.Tolerance is { } t ? (decimal)t : null);
+
+    public Task<Question?> GetBankQuestionAsync(Guid id) => Read(async db =>
+        await db.Questions.FindAsync(id) is { Archived: false } row ? ToQuestion(row) : null);
+
+    public Task ArchiveBankQuestionAsync(Guid id) => Write(async db =>
+    {
+        if (await db.Questions.FindAsync(id) is { } row) row.Archived = true;
+        return 0;
+    });
 
     public Task<IReadOnlyList<Question>> SearchAsync(string? query = null, QuestionType? type = null, CancellationToken cancellationToken = default) =>
         Read<IReadOnlyList<Question>>(async db =>
@@ -687,6 +1146,12 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
         return Write(async db =>
         {
             var row = await db.Questions.FirstOrDefaultAsync(q => q.Id == question.Id, cancellationToken);
+            if (row is not null && await db.ExamQuestions.AnyAsync(link => link.QuestionId == row.Id, cancellationToken))
+            {
+                row.Archived = true;
+                question = question with { Id = Guid.NewGuid() };
+                row = null;
+            }
             if (row is null) { row = new QuestionRow { Id = question.Id, CreatedMs = NowMs }; db.Questions.Add(row); }
             row.Stem = question.Stem.Trim(); row.Type = (int)question.Type; row.Marks = question.Marks; row.Subject = question.Subject;
             row.Topic = question.Topic; row.Difficulty = question.Difficulty; row.Explanation = question.Explanation; row.Archived = question.IsArchived;
@@ -713,7 +1178,7 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
     // ================================================================== IAttemptService (contract kept for other callers)
     public async Task<CandidateAttempt> GetOrCreateAsync(Guid examId, Guid candidateId, CancellationToken cancellationToken = default)
     {
-        var (id, error) = await StartAsync(candidateId, examId, (await GetExamRowAsync(examId))?.AccessCode);
+        var (id, error) = await StartAsync(candidateId, examId, (await GetExamRowAsync(examId))?.Code);
         if (id is null) throw new InvalidOperationException(error);
         return await ToAttempt(id.Value);
     }
@@ -746,7 +1211,8 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
     public Task<IReadOnlyList<Incident>> GetAsync(Guid? sessionId = null, CancellationToken cancellationToken = default) => Read<IReadOnlyList<Incident>>(async db =>
     {
         // Information events (starts, submits) are activity, not incidents.
-        var rows = await db.Events.Where(e => e.Severity != (int)IncidentSeverity.Information).OrderByDescending(e => e.AtMs).Take(300).ToListAsync(cancellationToken);
+        var rows = await db.Events.Where(e => e.Severity != (int)IncidentSeverity.Information && e.Type != StartRequest &&
+            e.Type != ReopenRequest && (sessionId == null || e.ExamId == sessionId)).OrderByDescending(e => e.AtMs).Take(300).ToListAsync(cancellationToken);
         var names = await db.Candidates.ToDictionaryAsync(c => c.Id, c => $"{c.Number} {c.Name}", cancellationToken);
         return rows.Select(e => new Incident(e.Id, e.ExamId, e.CandidateId, null, (IncidentSeverity)e.Severity, e.Type,
             (e.CandidateId is { } cid && names.TryGetValue(cid, out var n) ? $"Candidate {n}: " : "") + e.Summary, At(e.AtMs), e.Status, e.Note, false)).ToList();

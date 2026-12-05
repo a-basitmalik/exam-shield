@@ -1,5 +1,7 @@
 @page "/examiner/question-editor"
+@page "/examiner/question-editor/{EditId:guid}"
 @inject IQuestionBankService Bank
+@inject ExamShield.Web.Backend.ExamRepository Repo
 
 <PageTitle>Question editor · ExamShield</PageTitle>
 <PageHeader Section="Examiner / Question Bank" Title="Question Editor" Description="Create auto-markable or written-response items with validation and a live candidate preview."><Actions><a class="glass-button" href="/examiner/questions">Cancel</a><GlassButton Variant="primary" OnClick="Save">Save question</GlassButton></Actions></PageHeader>
@@ -30,10 +32,12 @@
 <ToastHost Title="Question saved" Message="@Toast" OnDismiss="() => Toast = null" />
 
 @code {
+    [Parameter] public Guid? EditId { get; set; }
     private QuestionType Type { get; set; } = QuestionType.SingleChoice;
     private int Marks { get; set; } = 2;
-    private string Subject { get; set; } = "Data Structures";
-    private string Topic { get; set; } = "Queues";
+    private string Subject { get; set; } = "";
+    private string Topic { get; set; } = "";
+    private string Difficulty { get; set; } = "Intermediate";
     private string Stem { get; set; } = string.Empty;
     private string Explanation { get; set; } = string.Empty;
     private string Accepted { get; set; } = string.Empty;
@@ -45,6 +49,19 @@
     private void AddOption() => Options.Add(new("", false));
     private void RemoveOption(int index) => Options.RemoveAt(index);
     private void SetCorrect(int index, bool value) { if (Type != QuestionType.MultipleChoice) for (var i = 0; i < Options.Count; i++) Options[i].Correct = i == index; else Options[index].Correct = value; }
+    protected override async Task OnParametersSetAsync()
+    {
+        if (EditId is not Guid id) return;
+        var question = await Repo.GetBankQuestionAsync(id);
+        if (question is null) { Error = "This question is no longer in the bank."; return; }
+        (Stem, Type, Marks, Subject, Topic, Difficulty) = (question.Stem, question.Type, question.Marks, question.Subject, question.Topic, question.Difficulty);
+        Explanation = question.Explanation ?? "";
+        Accepted = string.Join("; ", question.AcceptedAnswers ?? []);
+        Tolerance = question.Tolerance ?? 0;
+        if (question.Options.Count == 0) return;
+        Options.Clear();
+        Options.AddRange(question.Options.Select(o => new EditableOption(o.Text, o.IsCorrect)));
+    }
     private async Task Save()
     {
         Error = null;
@@ -52,8 +69,11 @@
         {
             var options = IsChoice ? Options.Select((item,index) => new QuestionOption(Guid.NewGuid(), item.Text, item.Correct, index + 1)).ToArray() : [];
             var accepted = Type is QuestionType.ShortAnswer or QuestionType.Numeric ? Accepted.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) : [];
-            var question = new Question(Guid.NewGuid(), Stem, Type, Marks, Subject, Topic, "Intermediate", options, Explanation, false, accepted, Type == QuestionType.Numeric ? Tolerance : null);
-            await Bank.SaveAsync(question); Toast = $"{Type} item added to {Topic}."; Stem = string.Empty; Explanation = string.Empty; Accepted = string.Empty;
+            if (EditId is Guid editing && await Repo.GetBankQuestionAsync(editing) is null) { Error = "This question is no longer in the bank."; return; }
+            var question = new Question(EditId ?? Guid.NewGuid(), Stem, Type, Marks, Subject, Topic, Difficulty, options, Explanation, false, accepted, Type == QuestionType.Numeric ? Tolerance : null);
+            var saved = await Bank.SaveAsync(question);
+            EditId = saved.Id;
+            Toast = "The question bank now shows the saved version.";
         }
         catch (ArgumentException exception) { Error = exception.Message; }
     }

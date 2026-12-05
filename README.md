@@ -12,9 +12,9 @@ The implementation follows the supplied visual reference and the user’s restra
 | Muted text | `#A6A8AA` |
 | Primary text | `#F0EFEC` |
 
-The browser defaults to an explicitly labeled simulation provider. Real policy inspection and provisioning are local Windows-only paths and must run only on an institution-owned, explicitly authorized test device. The examination itself (tests, candidate answers, timing, submission and marking) now has a real backend with a database and server-authoritative timing; see the candidate section below. Device lockdown is still a local pilot with no remote-control service, and staff sign-in remains the demo login.
+The browser defaults to an explicitly labeled simulation provider for device controls. Real policy inspection and provisioning are local Windows-only paths for authorized institutional test devices. The examination workflow uses server-backed accounts, assignments, answers, timing, submissions and marking.
 
-**Acceptance status:** Phase 2 is not complete and is a no-go for candidate use until the native Windows security and independent recovery rows in [phase2-test-matrix.csv](docs/phase2/phase2-test-matrix.csv) pass. See [phase2-acceptance.md](docs/phase2/phase2-acceptance.md).
+**Lockdown acceptance:** Native Windows security and recovery still require the physical checks in [phase2-test-matrix.csv](docs/phase2/phase2-test-matrix.csv). See [phase2-acceptance.md](docs/phase2/phase2-acceptance.md).
 
 ## Prerequisites
 
@@ -27,12 +27,13 @@ The browser defaults to an explicitly labeled simulation provider. Real policy i
 
 ## Candidate exam client (browser) and examination backend
 
-Candidates sit their tests in Chrome at **`/candidate/`**. The test player works the way students know from common online exam systems:
+Candidates can use **`/candidate/`** in a supported browser or the ExamShield Student app on macOS 13 or later. Sign in with an assigned username and password, capture the school or ID card, then speak to check the microphone. The server stores the image digest and basic sound measurements. Staff check the student's card before granting start permission.
 
 - a header with the candidate number, the connection and save status, the timer (click it to hide or show), messages from the invigilator, and an options menu with text size, contrast and the table of contents;
 - a numbered navigation bar along the bottom with an introduction page, the questions and the submission page. Answered questions are underlined, the current one is highlighted, and flagged ones carry a flag;
 - question types: single choice, multiple choice, true/false, numeric, short answer and essay. The essay editor has formatting, lists, special characters, undo/redo, a word count, full screen and 15-minute backup snapshots;
-- the submission page shows "All questions / Not attempted / Flagged" with **Submit and return to Dashboard**. Candidates can keep working after submitting until the test closes;
+- the test list only allows active tests to open. The candidate enters the test code and waits for start approval in Live Monitor;
+- the submission page shows all, unattempted and bookmarked questions. After submission the receipt shows which questions were attempted. To reopen an active test, the candidate requests permission and an administrator or invigilator approves it;
 - answers autosave. If the connection drops, they are kept on the device and sent when it returns. When time runs out, the server submits the test automatically;
 - browser exam security: full screen is required, leaving it or switching away is recorded, pasting from outside the test is blocked, and restricted shortcuts are blocked. All of these events reach the invigilator.
 
@@ -42,13 +43,21 @@ The backend is part of `ExamShield.Web`: an SQLite database (`src/ExamShield.Web
 - `/examiner/results` covers marking and results. Objective questions are marked automatically. Staff mark essays and unkeyed short answers, release results, and export CSV;
 - the question bank, the question editor (with the new Numeric type and answer keys), the exam builder (questions, roster, rules and test code are saved) and the incident center all run on the database.
 
-Candidate demo logins: candidate numbers **001–040**, PIN **1234**. Candidate 024 is Ali Khan. The *Data Structures — Midterm* opens immediately on first run. The *Algorithms — Quiz 4* opens 20 minutes later and needs the test code **ALG4**. Delete `App_Data/examshield.db` to start again from fresh data.
+In a fresh Development database, the *Data Structures — Midterm* opens immediately with the code **PRACTICE**. Use candidate **024** and PIN **1234**. The *Algorithms — Quiz 4* uses code **ALG4** and opens after 20 minutes. Point `ExamShield__DataDir` to a new directory for an isolated run.
 
 ```bash
 ASPNETCORE_ENVIRONMENT=Development dotnet run --project src/ExamShield.Web/ExamShield.Web.csproj
 # then open http://localhost:<port>/candidate/ in Chrome
 dotnet run --project tests/ExamShield.Backend.Tests/ExamShield.Backend.Tests.csproj
 ```
+
+### Build the macOS app
+
+```bash
+bash clients/macos/build.sh
+```
+
+The build is signed locally and opens the production candidate client by default. An alternative candidate URL and a fresh output directory can be supplied as arguments. The default build is windowed so you can close it during testing. Enter full screen when the exam prompts you. For broad distribution, supply a Developer ID signing identity and notarize the build. Managed kiosk and physical device acceptance are separate from this test build.
 
 ## Run the staff app
 
@@ -71,7 +80,7 @@ When running directly from the build tree, use the Development environment so Bl
 ASPNETCORE_ENVIRONMENT=Development dotnet run --project src/ExamShield.Web/ExamShield.Web.csproj
 ```
 
-Demo password for every staff role: `demo123`.
+For a fresh Development database the staff password is `demo123`. Production seeds staff accounts only with supplied initial passwords of 16 or more characters.
 
 | Role | Email |
 |---|---|
@@ -79,23 +88,11 @@ Demo password for every staff role: `demo123`.
 | Examiner | `examiner@examshield.demo` |
 | Invigilator | `invigilator@examshield.demo` |
 
-Role selection occurs on the login screen. Route gating is a Phase 1 UI boundary, not production authorization.
+Staff sign in with their account email. The server assigns the role from the account, and Admin → Users & Roles manages accounts. Both Admin → Live Monitoring and Invigilator → Live Hall can act on start and reopen requests.
 
-## Run the Windows student app
+## Windows student app
 
-On Windows:
-
-```powershell
-dotnet restore src/ExamShield.Student.Wpf/ExamShield.Student.Wpf.csproj
-dotnet run --project src/ExamShield.Student.Wpf/ExamShield.Student.Wpf.csproj
-```
-
-Student demo credentials:
-
-- Candidate ID: `024`
-- PIN: `1234`
-
-The waiting room includes a normal demonstration and a deterministic 60-second timer-expiry scene.
+`clients/windows/ExamShieldStudent` is a WebView2 kiosk shell around `/candidate/` (same host contract as the macOS app). Build on Windows with `dotnet publish -c Release -r win-x64 --self-contained`; configure `examshield.json` (url, kiosk, exitCode). See `clients/windows/ExamShieldStudent/README.md` for what the lock covers. It has not yet been compiled or run on a Windows machine.
 
 ## Build and test
 
@@ -130,7 +127,7 @@ The shared interfaces keep transport separate from policy/evidence logic. A futu
 
 Start with the [operator runbook](docs/phase2/pilot-operator-runbook.md) and [provisioning/rollback guide](docs/phase2/provision-and-rollback.md). Installation scripts live under `scripts/windows/`. The provisioning CLI is preview-first, refuses unsupported/non-elevated applies, requires explicit device/rescue evidence and confirmation, captures all backups before mutation, and attempts reverse-order rollback on a partial failure.
 
-Do not place server/API keys in the repository. Phase 2 does not consume one.
+Keep deployment keys outside the repository.
 
 ## Key demo paths
 
@@ -143,13 +140,6 @@ See [screens-and-routes.md](docs/screens-and-routes.md), [mock-scenarios.md](doc
 
 ## Current phase boundaries
 
-Not implemented by design:
-
-- accepted production lockdown or candidate deployment (native pilot tests are still pending);
-- backend authentication, access tokens, signed device registration, or production authorization;
-- PostgreSQL or any production database;
-- server-mediated cross-device commands, acknowledgements or remote browser-to-agent control;
-- authoritative server time, answer upload, durable submission receipts, or result delivery;
-- SSH, cloud infrastructure, domain configuration, or deployment.
+The browser and macOS test client provide the connected exam workflow. Remaining simulation surfaces include Windows device controls and some hall, policy, notice, and audit views. Signed device registration and remote agent controls are separate pilot work.
 
 The future integration proposal is documented in [future-fastapi-contracts.md](docs/future-fastapi-contracts.md).

@@ -901,3 +901,6 @@ progress::-webkit-progress-value { background: linear-gradient(90deg, #858a90, #
 .mk-nav button:first-child { border-radius: 4px 0 0 4px; } .mk-nav button:last-child { border-radius: 0 4px 4px 0; margin-left: -1px; }
 .mk-empty { padding: 60px 20px; text-align: center; color: var(--mk-ink2); }
 @media (max-width: 1100px) { .mk-body { grid-template-columns: 1fr; } .mk-orig { grid-template-columns: 1fr; } .mk-main { border-right: 0; } }
+
+.upload-box { margin-bottom: 18px; padding: 16px; border: 1px dashed var(--border, #b9c2d0); border-radius: 12px; display: grid; gap: 8px; }
+.upload-box small a { margin-right: 10px; }

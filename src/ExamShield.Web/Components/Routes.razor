@@ -1,12 +1,35 @@
 @inject NavigationManager Navigation
+@using Microsoft.AspNetCore.Components.Authorization
 
 <Router AppAssembly="typeof(Program).Assembly">
     <Found Context="routeData">
         @* Multiple URLs intentionally share workspace component types. Keying the
            RouteView by URI prevents Blazor from reusing a page instance whose
            content was created for the previous URL. *@
-        <RouteView @key="Navigation.Uri" RouteData="routeData" DefaultLayout="typeof(MainLayout)" />
-        <FocusOnNavigate RouteData="routeData" Selector="h1" />
+        <AuthorizeView Context="auth">
+            <Authorized>
+                @if (AllowsPath(auth.User) || PublicPath)
+                {
+                    <RouteView @key="Navigation.Uri" RouteData="routeData" DefaultLayout="typeof(MainLayout)" />
+                    <FocusOnNavigate RouteData="routeData" Selector="h1" />
+                }
+                else
+                {
+                    <main class="public-shell"><section class="route-blocked glass-card"><h1>Access restricted</h1><p>Your account cannot open this workspace.</p><a class="glass-button" href="/login">Staff sign-in</a></section></main>
+                }
+            </Authorized>
+            <NotAuthorized>
+                @if (PublicPath)
+                {
+                    <RouteView @key="Navigation.Uri" RouteData="routeData" DefaultLayout="typeof(MainLayout)" />
+                    <FocusOnNavigate RouteData="routeData" Selector="h1" />
+                }
+                else
+                {
+                    <main class="public-shell"><section class="route-blocked glass-card"><h1>Sign in to open this workspace</h1><a class="glass-button" href="/login">Staff sign-in</a></section></main>
+                }
+            </NotAuthorized>
+        </AuthorizeView>
     </Found>
     <NotFound>
         <LayoutView Layout="typeof(MainLayout)">
@@ -14,3 +37,16 @@
         </LayoutView>
     </NotFound>
 </Router>
+
+@code {
+    private string Path => new Uri(Navigation.Uri).AbsolutePath.ToLowerInvariant().TrimEnd('/');
+    private bool PublicPath => Path is "" or "/login" or "/style-showcase" or "/error";
+
+    private bool AllowsPath(System.Security.Claims.ClaimsPrincipal user)
+    {
+        if (Path.StartsWith("/admin", StringComparison.Ordinal)) return user.IsInRole(nameof(Role.SuperAdmin));
+        if (Path.StartsWith("/examiner", StringComparison.Ordinal)) return user.IsInRole(nameof(Role.Examiner)) || (user.IsInRole(nameof(Role.SuperAdmin)) && (Path.StartsWith("/examiner/results", StringComparison.Ordinal) || Path.StartsWith("/examiner/marking", StringComparison.Ordinal)));
+        if (Path.StartsWith("/invigilator", StringComparison.Ordinal)) return user.IsInRole(nameof(Role.Invigilator));
+        return user.IsInRole(nameof(Role.SuperAdmin)) || user.IsInRole(nameof(Role.Examiner)) || user.IsInRole(nameof(Role.Invigilator));
+    }
+}

@@ -1,0 +1,48 @@
+@page "/examiner/subjects"
+@using ExamShield.Web.Backend
+@inject ExamRepository Repo
+@inject SubjectScope Scope
+@inject NavigationManager Navigation
+@inject AuthenticationStateProvider Auth
+
+<PageTitle>Choose a subject · ExamShield</PageTitle>
+<PageHeader Section="Examiner" Title="Choose a subject" Description="Pick the subject you want to work on. Exams, marking, results and the exam builder then show only that subject. You can come back here any time to switch." />
+
+@if (!Loaded) { <p class="ops-empty">Loading your subjects…</p> }
+else if (Items.Count == 0)
+{
+    <GlassCard Title="No subjects yet"><p class="ops-empty">An administrator has not assigned a subject to you. Ask them to open Subjects and give you one, then sign in again.</p></GlassCard>
+}
+else
+{
+    <div class="subject-cards">
+        @foreach (var s in Items)
+        {
+            <button type="button" class="subject-card @(Scope.Selected.Equals(s.Name, StringComparison.OrdinalIgnoreCase) ? "current" : null)" @onclick="() => Pick(s.Name)">
+                <strong>@s.Name</strong>
+                <span class="subject-meta"><b>@s.Exams</b> exam@(s.Exams == 1 ? "" : "s") · <b>@s.Students</b> student@(s.Students == 1 ? "" : "s")</span>
+                <span class="subject-go">@(Scope.Selected.Equals(s.Name, StringComparison.OrdinalIgnoreCase) ? "Current subject · Open" : "Open subject →")</span>
+            </button>
+        }
+    </div>
+    @if (Items.Count > 1) { <p><GlassButton OnClick="() => Pick(string.Empty)">Work across all my subjects</GlassButton></p> }
+}
+
+@code {
+    private List<ExamRepository.SubjectInfo> Items = [];
+    private bool Loaded;
+
+    protected override async Task OnInitializedAsync()
+    {
+        var user = (await Auth.GetAuthenticationStateAsync()).User;
+        Guid.TryParse(user.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value, out var me);
+        Items = (await Repo.GetSubjectInfosAsync()).Where(s => s.ExaminerId == me).ToList();
+        Loaded = true;
+    }
+
+    private void Pick(string name)
+    {
+        Scope.Select(name);
+        Navigation.NavigateTo("/examiner");
+    }
+}

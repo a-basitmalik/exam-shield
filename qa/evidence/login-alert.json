@@ -1,0 +1,17 @@
+{
+  "url": "https://examshield.nalexustechnologies.com/login",
+  "checks": [
+    {
+      "width": 390,
+      "expected": "Blank alert hidden; invalid sign-in message visible.",
+      "actual": "Both conditions verified in Chromium.",
+      "status": "FIXED — VERIFIED"
+    },
+    {
+      "width": 1440,
+      "expected": "Blank alert hidden; invalid sign-in message visible.",
+      "actual": "Both conditions verified in Chromium.",
+      "status": "FIXED — VERIFIED"
+    }
+  ]
+}

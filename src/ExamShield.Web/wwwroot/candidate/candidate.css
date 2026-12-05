@@ -272,3 +272,27 @@ body:not(:has(.navbar)) .toasts { bottom: 20px; }
 .ri-row { display: grid; grid-template-columns: 140px 1fr; gap: 12px; padding: 8px 0; border-top: 1px solid var(--line); white-space: pre-wrap; }
 .ri-row > span { color: var(--ink-3); font-size: .88rem; font-weight: 600; }
 @media (max-width: 720px) { .ri-row { grid-template-columns: 1fr; gap: 2px; } .result-total { grid-template-columns: 1fr; } }
+.check-in { width: min(100%, 34rem); }
+.check-in .card-preview { width: 100%; max-height: 42vh; object-fit: contain; border-radius: 10px; background: #131821; }
+.check-in meter { width: 100%; }
+.question-stem { -webkit-user-select: none; user-select: none; }
+.question-footer { display: flex; justify-content: flex-end; margin-top: 24px; }
+.editor .ed-short { min-height: 100px; }
+.receipt-questions { max-height: 34vh; overflow: auto; line-height: 1.65; }
+.navbar[hidden] { display: none; }
+
+.check-in meter { margin: 18px 0 8px; display: block; height: 14px; }
+.check-in > .btn-primary { margin-top: 18px; }
+.check-in > .btn:not(.btn-primary) { margin: 14px 12px 0 0; min-height: 42px; padding: 8px 22px; }
+.ri-compare { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.ri-col { border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; background: #fff; }
+.ri-col > span, .ri-lines-head span { display: block; font-size: .78rem; font-weight: 600; color: #555b61; margin-bottom: 4px; }
+.ri-col.ok { border-color: #8fc9a1; background: #f1faf4; } .ri-col.bad { border-color: #e2a1a1; background: #fdf3f3; }
+.ri-lines { display: grid; gap: 8px; }
+.ri-lines-head, .ri-line { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.ri-line > div { border: 1px solid var(--line); border-radius: 12px; padding: 8px 12px; background: #fff; }
+.ri-line.correct > div { border-color: #8fc9a1; background: #f1faf4; } .ri-line.wrong > div { border-color: #e2a1a1; background: #fdf3f3; } .ri-line.note > div { border-color: #a9c6de; background: #f1f7fc; }
+.ri-line:not(.correct):not(.wrong):not(.note) .ri-line-note { border-style: dashed; color: #888; }
+@media (max-width: 700px) { .ri-compare, .ri-lines-head, .ri-line { grid-template-columns: 1fr; } }
+.btn { border-radius: 999px; } .test-card .btn, .btn { padding-inline: 20px; }
+.ri-compare.one { grid-template-columns: 1fr; }

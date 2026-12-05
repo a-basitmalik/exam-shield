@@ -21,13 +21,23 @@ public sealed class ExamDbContext(DbContextOptions<ExamDbContext> options) : DbC
     public DbSet<HallRow> Halls => Set<HallRow>();
     public DbSet<SeatRow> Seats => Set<SeatRow>();
     public DbSet<DeviceRow> Devices => Set<DeviceRow>();
+    public DbSet<DeviceEnrollmentRow> DeviceEnrollments => Set<DeviceEnrollmentRow>();
     public DbSet<StaffRow> Staff => Set<StaffRow>();
+    public DbSet<SubjectRow> Subjects => Set<SubjectRow>();
+    public DbSet<ExamExemptionRow> ExamExemptions => Set<ExamExemptionRow>();
+    public DbSet<ExamInvigilatorRow> ExamInvigilators => Set<ExamInvigilatorRow>();
     public DbSet<AuditRow> Audit => Set<AuditRow>();
+    public DbSet<IdentityCheckRow> IdentityChecks => Set<IdentityCheckRow>();
+    public DbSet<SubmissionArchiveRow> SubmissionArchives => Set<SubmissionArchiveRow>();
+    public DbSet<DraftRecoveryRow> DraftRecoveries => Set<DraftRecoveryRow>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
         b.Entity<CandidateRow>().HasIndex(x => x.Number).IsUnique();
         b.Entity<ExamQuestionRow>().HasKey(x => new { x.ExamId, x.QuestionId });
+        b.Entity<ExamExemptionRow>().HasKey(x => new { x.ExamId, x.CandidateId });
+        b.Entity<SubjectRow>().HasIndex(x => x.Name).IsUnique();
+        b.Entity<ExamInvigilatorRow>().HasKey(x => new { x.ExamId, x.StaffId });
         b.Entity<AssignmentRow>().HasKey(x => new { x.ExamId, x.CandidateId });
         b.Entity<AttemptRow>().HasIndex(x => new { x.ExamId, x.CandidateId }).IsUnique();
         b.Entity<ResponseRow>().HasKey(x => new { x.AttemptId, x.QuestionId });
@@ -38,7 +48,35 @@ public sealed class ExamDbContext(DbContextOptions<ExamDbContext> options) : DbC
         b.Entity<DeviceRow>().HasIndex(x => x.DeviceKey).IsUnique();
         b.Entity<StaffRow>().HasIndex(x => x.Email).IsUnique();
         b.Entity<AuditRow>().HasIndex(x => x.AtMs);
+        b.Entity<IdentityCheckRow>().HasIndex(x => x.SessionId).IsUnique();
+        b.Entity<SubmissionArchiveRow>().HasIndex(x => new { x.AttemptId, x.Revision }).IsUnique();
+        b.Entity<DraftRecoveryRow>().HasIndex(x => new { x.AttemptId, x.Digest }).IsUnique();
     }
+}
+
+public sealed class DeviceEnrollmentRow
+{
+    [System.ComponentModel.DataAnnotations.Key]
+    public string Digest { get; set; } = "";
+    public long ExpiresMs { get; set; }
+}
+
+public sealed class SubmissionArchiveRow
+{
+    public Guid Id { get; set; }
+    public Guid AttemptId { get; set; }
+    public int Revision { get; set; }
+    public string SnapshotJson { get; set; } = "";
+    public byte[]? Pdf { get; set; }
+}
+
+public sealed class DraftRecoveryRow
+{
+    public Guid Id { get; set; }
+    public Guid AttemptId { get; set; }
+    public string Digest { get; set; } = "";
+    public long ReceivedMs { get; set; }
+    public string ResponsesJson { get; set; } = "";
 }
 
 public sealed class CandidateRow
@@ -48,7 +86,10 @@ public sealed class CandidateRow
     public string Name { get; set; } = "";
     public string Email { get; set; } = "";
     public string PinHash { get; set; } = "";
+    public string SecurityStamp { get; set; } = "";
     public bool Active { get; set; } = true;
+    public string Subjects { get; set; } = "";       // subjects the student is enrolled in, separated by ;
+    public long LastSeenMs { get; set; }
 }
 
 public sealed class ExamRow
@@ -70,6 +111,7 @@ public sealed class ExamRow
     public bool RequireFullscreen { get; set; } = true;
     public bool BlockClipboard { get; set; } = true;
     public bool RequireApp { get; set; }            // only on approved computers running the ExamShield app
+    public long? ClosedAtMs { get; set; }
 }
 
 public sealed class QuestionRow
@@ -102,6 +144,13 @@ public sealed class AssignmentRow
     public Guid CandidateId { get; set; }
     public int ExtraMinutes { get; set; }
     public Guid? SeatId { get; set; }
+    public bool Manual { get; set; }                 // added by hand to an exam of a subject they are not enrolled in
+}
+
+public sealed class ExamExemptionRow
+{
+    public Guid ExamId { get; set; }
+    public Guid CandidateId { get; set; }
 }
 
 public sealed class AttemptRow
@@ -135,6 +184,7 @@ public sealed class ResponseRow
     public long ClientVersion { get; set; }
     public double? Awarded { get; set; }
     public string? MarkerNote { get; set; }
+    public string? Annotations { get; set; }        // JSON [{line, kind, text}] line-by-line feedback
 }
 
 public sealed class SnapshotRow
@@ -219,6 +269,15 @@ public sealed class StaffRow
     public bool Active { get; set; } = true;
     public long CreatedMs { get; set; }
     public long? LastLoginMs { get; set; }
+    public string Subjects { get; set; } = "";       // subjects this staff member works on, separated by ;
+    public bool AlsoInvigilator { get; set; }        // an examiner who also invigilates
+    public long LastSeenMs { get; set; }
+}
+
+public sealed class ExamInvigilatorRow
+{
+    public Guid ExamId { get; set; }
+    public Guid StaffId { get; set; }
 }
 
 public sealed class AuditRow
@@ -229,4 +288,22 @@ public sealed class AuditRow
     public string Action { get; set; } = "";
     public string Target { get; set; } = "";
     public string Detail { get; set; } = "";
+}
+
+/// <summary>
+/// Evidence that the candidate completed the pre-test identity ceremony for one
+/// authenticated session. The ID image and voice are deliberately not retained:
+/// only a digest and signal measurements are stored.
+/// </summary>
+public sealed class IdentityCheckRow
+{
+    public Guid Id { get; set; }
+    public Guid CandidateId { get; set; }
+    public string SessionId { get; set; } = "";
+    public string CardSha256 { get; set; } = "";
+    public int CardBytes { get; set; }
+    public byte[]? Photo { get; set; }
+    public double VoicePeak { get; set; }
+    public int VoiceDurationMs { get; set; }
+    public long VerifiedMs { get; set; }
 }

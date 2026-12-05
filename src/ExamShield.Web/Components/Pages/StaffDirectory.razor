@@ -1,0 +1,68 @@
+@page "/admin/staff"
+@using ExamShield.Web.Backend
+@using Microsoft.JSInterop
+@implements IDisposable
+@inject ExamRepository Repo
+@inject IJSRuntime JS
+
+<PageTitle>Examiners and invigilators · ExamShield</PageTitle>
+<PageHeader Section="Administrator" Title="Examiners and invigilators" Description="Everyone who sets, supervises or marks exams: who is online right now, what they cover, and a one-click way into their account.">
+    <Actions><a class="glass-button button-primary" href="/admin/users">Create or upload accounts</a></Actions>
+</PageHeader>
+<div class="stat-grid compact-stats">
+    <StatTile Icon="users" Value="@People.Count.ToString()" Label="People" />
+    <StatTile Icon="monitor" Value="@People.Count(p => p.Online).ToString()" Label="Online now" Tone="ready" />
+    <StatTile Icon="exams" Value="@People.Count(p => p.Role == Role.Examiner).ToString()" Label="Examiners" />
+    <StatTile Icon="control" Value="@People.Count(p => p.Role == Role.Invigilator || p.AlsoInvigilator).ToString()" Label="Can invigilate" />
+</div>
+<div class="operations-controls">
+    <div class="field-group"><label for="staff-search">Find someone</label><input id="staff-search" @bind="Search" @bind:event="oninput" placeholder="Name, email or subject" /></div>
+    <div class="field-group"><label for="staff-filter">Show</label><select id="staff-filter" @bind="Filter"><option>All</option><option>Examiners</option><option>Invigilators</option><option>Online</option><option>Offline</option></select></div>
+</div>
+<GlassCard Title="Staff">
+    <div class="table-wrap"><table class="glass-table">
+        <thead><tr><th>Name</th><th>Role</th><th>Subjects</th><th>Status</th><th>Last signed in</th><th>Account</th><th></th></tr></thead>
+        <tbody>
+        @foreach (var p in Visible)
+        {
+            <tr><td><strong>@p.Name</strong><small>@p.Email</small></td>
+                <td>@p.Role@(p.AlsoInvigilator ? " + Invigilator" : "")</td>
+                <td>@(string.IsNullOrEmpty(p.Subjects) ? "—" : p.Subjects.Replace(";", ", "))</td>
+                <td><span class="online-dot @(p.Online ? "on" : null)"></span>@(p.Online ? "Online" : p.LastSeenMs > 0 ? "Offline · seen " + Ago(p.LastSeenMs) : "Offline")</td>
+                <td>@(p.LastLoginMs > 0 ? Ago(p.LastLoginMs) : "Never")</td>
+                <td><StatusBadge Tone="@(p.Active ? "ready" : "neutral")">@(p.Active ? "Active" : "Inactive")</StatusBadge></td>
+                <td><GlassButton Variant="primary" Disabled="@(!p.Active)" OnClick="() => Open(p)">Open account</GlassButton>
+                    <GlassButton Disabled="@(!p.Online)" OnClick="() => Watch(p)">Camera</GlassButton></td></tr>
+        }
+        </tbody>
+    </table></div>
+    @if (!Visible.Any()) { <p class="ops-empty">No examiners or invigilators match. Create them from Accounts.</p> }
+</GlassCard>
+<LiveViewModal Open="WatchOpen" Kind="staff" TargetId="WatchId" Name="@WatchName" OnClose="() => WatchOpen = false" />
+
+@code {
+    private List<ExamRepository.StaffMember> People = [];
+    private string Search = "", Filter = "All", WatchName = "";
+    private Guid WatchId;
+    private bool WatchOpen;
+    private System.Threading.Timer? timer;
+    private IEnumerable<ExamRepository.StaffMember> Visible => People.Where(p =>
+        $"{p.Name} {p.Email} {p.Subjects}".Contains(Search, StringComparison.OrdinalIgnoreCase) &&
+        (Filter switch { "Examiners" => p.Role == Role.Examiner, "Invigilators" => p.Role == Role.Invigilator || p.AlsoInvigilator, "Online" => p.Online, "Offline" => !p.Online, _ => true }))
+        .OrderByDescending(p => p.Online).ThenBy(p => p.Name);
+
+    protected override async Task OnInitializedAsync()
+    {
+        await Load();
+        timer = new System.Threading.Timer(_ => InvokeAsync(async () => { await Load(); StateHasChanged(); }), null, 5000, 5000);
+    }
+    private async Task Load() => People = await Repo.GetStaffDirectoryAsync();
+    private async Task Open(ExamRepository.StaffMember p) => await JS.InvokeVoidAsync("examShieldOpenAccount", p.Id);
+    private void Watch(ExamRepository.StaffMember p) { WatchId = p.Id; WatchName = p.Name; WatchOpen = true; }
+    private static string Ago(long ms)
+    {
+        var s = Math.Max(0, (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - ms) / 1000);
+        return s < 90 ? "just now" : s < 3600 ? $"{s / 60} min ago" : s < 86400 ? $"{s / 3600} h ago" : $"{s / 86400} d ago";
+    }
+    public void Dispose() => timer?.Dispose();
+}

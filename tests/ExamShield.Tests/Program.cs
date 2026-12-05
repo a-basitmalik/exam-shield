@@ -21,7 +21,7 @@ internal sealed class ExamShieldTestSuite
         await Run("incident note and status update audit state", IncidentFlow);
         await Run("attempt answers persist and submit a DEMO receipt", AttemptFlow);
         await Run("60-second countdown expires deterministically", CountdownFlow);
-        await Run("all 33 staff screen routes are compiled", RouteInventory);
+        await Run("connected staff routes replace the mock navigation", RouteInventory);
         await Run("Liquid Obsidian components compile into web assembly", ComponentInventory);
 
         Console.WriteLine();
@@ -120,9 +120,10 @@ internal sealed class ExamShieldTestSuite
     private static Task RouteInventory()
     {
         var routes = typeof(GlassCard).Assembly.GetTypes().SelectMany(type => type.GetCustomAttributes(typeof(RouteAttribute), false).Cast<RouteAttribute>()).Select(attribute => attribute.Template).ToArray();
-        var staff = routes.Count(route => route.StartsWith("/admin", StringComparison.Ordinal) || route.StartsWith("/examiner", StringComparison.Ordinal) || route.StartsWith("/invigilator", StringComparison.Ordinal));
-        Equal(33, staff, "staff route count");
-        foreach (var required in new[] { "/admin/devices", "/admin/exam-control", "/admin/pilot", "/examiner/builder", "/examiner/security-profile", "/invigilator/incidents", "/invigilator/pilot-health", "/examiner/marking", "/examiner/results", "/examiner/import" }) True(routes.Contains(required), $"missing {required}");
+        foreach (var required in new[] { "/admin/seating", "/admin/submissions", "/admin/users", "/examiner/builder", "/examiner/schedule", "/examiner/submissions", "/examiner/marking", "/examiner/results", "/examiner/import", "/invigilator/incidents", "/invigilator/seating", "/invigilator/submissions" })
+            True(routes.Contains(required), $"missing {required}");
+        foreach (var removed in new[] { "/admin/pilot", "/admin/policies", "/examiner/security-profile", "/invigilator/pilot-health" })
+            True(!routes.Contains(removed), $"mock route still exposed: {removed}");
         return Task.CompletedTask;
     }
 

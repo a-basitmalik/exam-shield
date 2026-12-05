@@ -7,7 +7,6 @@
     <Project Path="src/ExamShield.Provisioning/ExamShield.Provisioning.csproj" />
     <Project Path="src/ExamShield.WindowsPolicies/ExamShield.WindowsPolicies.csproj" />
     <Project Path="src/ExamShield.Web/ExamShield.Web.csproj" />
-    <Project Path="src/ExamShield.Student.Wpf/ExamShield.Student.Wpf.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/ExamShield.Backend.Tests/ExamShield.Backend.Tests.csproj" />

@@ -1,0 +1,134 @@
+@page "/admin/subjects"
+@using ExamShield.Web.Backend
+@inject ExamRepository Repo
+@inject DemoStore Store
+
+<PageTitle>Subjects · ExamShield</PageTitle>
+<PageHeader Section="Administrator" Title="Subjects" Description="Create subjects, then give each one to an examiner and enrol students. A subject has one examiner. Exams belong to a subject, and enrolled students see them automatically.">
+    <Actions><GlassButton OnClick="() => ShowUpload = true">Upload subjects</GlassButton></Actions>
+</PageHeader>
+
+<GlassCard Title="New subject">
+    <div class="operations-controls">
+        <div class="field-group"><label for="new-subject">Subject name</label><input id="new-subject" @bind="NewName" @bind:event="oninput" placeholder="e.g. Computer Science" @onkeydown="OnKey" /></div>
+        <GlassButton Variant="primary" Disabled="@(NewName.Trim().Length == 0)" OnClick="Add">Add subject</GlassButton>
+    </div>
+    @if (Feedback is not null) { <p role="status" class="ops-feedback">@Feedback</p> }
+    @if (Error is not null) { <p role="alert" class="form-error">@Error</p> }
+</GlassCard>
+
+<GlassCard Title="All subjects">
+    <div class="table-wrap"><table class="glass-table">
+        <thead><tr><th>Subject</th><th>Examiner</th><th>Students</th><th>Exams</th><th>Actions</th></tr></thead>
+        <tbody>
+        @foreach (var s in Items)
+        {
+            <tr><td><strong>@s.Name</strong></td>
+                <td>@if (s.ExaminerId is not null) { <span>@s.ExaminerName</span> }
+                    else { <select aria-label="@("Examiner for " + s.Name)" @onchange="e => Pick(s.Id, e.Value?.ToString())">
+                        <option value="">Choose an examiner…</option>
+                        @foreach (var x in Examiners) { <option value="@x.Id">@x.Name</option> }
+                    </select> }</td>
+                <td>@s.Students</td><td>@s.Exams</td>
+                <td>@if (s.ExaminerId is not null) { <GlassButton OnClick="() => Unassign(s.Id)">Unassign examiner</GlassButton> }
+                    <GlassButton OnClick="() => Remove(s)">Delete</GlassButton></td></tr>
+        }
+        </tbody>
+    </table></div>
+    @if (Items.Count == 0) { <p class="ops-empty">No subjects yet. Add one above or upload a CSV.</p> }
+</GlassCard>
+
+<GlassModal Open="ShowUpload" Title="Upload subjects" OnClose="CloseUpload">
+    <ChildContent>
+        <a class="template-download" href="/templates/subjects-template.csv" download="subjects-template.csv">
+            <span class="template-download-icon" aria-hidden="true">↓</span>
+            <span><strong>Download the CSV template</strong><small>One subject per row. Optionally add an examiner's email to assign it.</small></span>
+        </a>
+        <div class="field-group"><label for="subject-file">Subject list (.csv or .txt)</label><InputFile id="subject-file" OnChange="ReadFile" accept=".csv,.txt" /></div>
+        @if (Rows.Count > 0) { <p role="status" class="ops-feedback">@Rows.Count subject(s) ready: @string.Join(", ", Rows.Take(5).Select(r => r.Name))@(Rows.Count > 5 ? "…" : "")</p> }
+        @if (UploadResult is not null) { <p role="status" class="ops-feedback">@UploadResult</p> }
+        @if (Error is not null) { <p role="alert" class="form-error">@Error</p> }
+    </ChildContent>
+    <Actions>
+        <GlassButton OnClick="CloseUpload">@(UploadResult is null ? "Cancel" : "Done")</GlassButton>
+        @if (UploadResult is null) { <GlassButton Variant="primary" Disabled="@(Rows.Count == 0)" OnClick="Upload">Add subjects</GlassButton> }
+    </Actions>
+</GlassModal>
+
+@code {
+    private sealed record Row(string Name, string? ExaminerEmail);
+    private List<ExamRepository.SubjectInfo> Items = [];
+    private List<ExamRepository.StaffMember> Examiners = [];
+    private List<Row> Rows = [];
+    private string NewName = "";
+    private string? Feedback, Error, UploadResult;
+    private bool ShowUpload;
+    private string Who => Store.CurrentUser?.DisplayName ?? "Administrator";
+
+    protected override Task OnInitializedAsync() => Load();
+    private async Task Load()
+    {
+        Items = await Repo.GetSubjectInfosAsync();
+        Examiners = (await Repo.GetAllStaffAsync()).Where(x => x.Role == Role.Examiner).ToList();
+    }
+    private async Task OnKey(KeyboardEventArgs e) { if (e.Key == "Enter" && NewName.Trim().Length > 0) await Add(); }
+    private async Task Add()
+    {
+        Error = Feedback = null;
+        var created = await Repo.CreateSubjectsAsync([NewName], Who);
+        if (created == 0) Error = "That subject already exists."; else Feedback = $"{NewName.Trim()} added.";
+        NewName = ""; await Load();
+    }
+    private async Task Pick(Guid subject, string? examiner)
+    {
+        Error = Feedback = null;
+        if (!Guid.TryParse(examiner, out var id)) return;
+        try { await Repo.SetSubjectExaminerAsync(subject, id, Who); Feedback = "Examiner assigned."; }
+        catch (ArgumentException ex) { Error = ex.Message; }
+        await Load();
+    }
+    private async Task Unassign(Guid subject) { Error = Feedback = null; await Repo.SetSubjectExaminerAsync(subject, null, Who); Feedback = "Examiner unassigned."; await Load(); }
+    private async Task Remove(ExamRepository.SubjectInfo s)
+    {
+        Error = Feedback = null;
+        try { await Repo.DeleteSubjectAsync(s.Id, Who); Feedback = $"{s.Name} deleted."; }
+        catch (ArgumentException ex) { Error = ex.Message; }
+        await Load();
+    }
+
+    private async Task ReadFile(Microsoft.AspNetCore.Components.Forms.InputFileChangeEventArgs e)
+    {
+        Error = null; Rows = [];
+        try
+        {
+            using var reader = new StreamReader(e.File.OpenReadStream(500_000));
+            var lines = (await reader.ReadToEndAsync()).Split(['\n', '\r'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            foreach (var line in lines)
+            {
+                var cells = line.Split(',').Select(c => c.Trim().Trim('"')).ToArray();
+                if (cells.Length == 0 || cells[0].Length == 0) continue;
+                if (Rows.Count == 0 && cells[0].ToLowerInvariant() is "subject" or "subjects" or "name" or "subject name") continue;
+                Rows.Add(new Row(cells[0], cells.Length > 1 && cells[1].Length > 0 ? cells[1] : null));
+            }
+            if (Rows.Count == 0) Error = "No subjects found. Put one subject per row.";
+        }
+        catch (Exception) { Error = "That file could not be read. Use a .csv or .txt file."; }
+    }
+    private async Task Upload()
+    {
+        Error = null;
+        var created = await Repo.CreateSubjectsAsync(Rows.Select(r => r.Name), Who);
+        await Load();
+        var problems = new List<string>();
+        foreach (var row in Rows.Where(r => r.ExaminerEmail is not null))
+        {
+            var examiner = Examiners.FirstOrDefault(x => x.Email.Equals(row.ExaminerEmail, StringComparison.OrdinalIgnoreCase));
+            var subject = Items.FirstOrDefault(i => i.Name.Equals(row.Name, StringComparison.OrdinalIgnoreCase));
+            if (examiner is null || subject is null) { problems.Add($"{row.Name}: no examiner with email {row.ExaminerEmail}"); continue; }
+            try { await Repo.SetSubjectExaminerAsync(subject.Id, examiner.Id, Who); } catch (ArgumentException ex) { problems.Add(ex.Message); }
+        }
+        await Load();
+        UploadResult = $"{created} subject(s) added, {Rows.Count - created} already existed." + (problems.Count > 0 ? " Not assigned: " + string.Join("; ", problems.Take(5)) : "");
+    }
+    private void CloseUpload() { ShowUpload = false; Rows = []; UploadResult = null; Error = null; }
+}

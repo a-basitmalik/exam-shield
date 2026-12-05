@@ -1,0 +1,87 @@
+@page "/examiner/schedule"
+@inject IExamService Exams
+@inject ExamShield.Web.Backend.SubjectScope Scope
+@inject NavigationManager Navigation
+@inject ExamShield.Web.Backend.ExamRepository Repo
+
+<PageTitle>Schedule · ExamShield</PageTitle>
+<PageHeader Section="Examiner" Title="Exam schedule" Description="Published exam windows are shown in Pakistan Standard Time.">
+    <Actions><a class="glass-button button-primary" href="/examiner/builder">Create exam</a></Actions>
+</PageHeader>
+@if (new Uri(Navigation.Uri).Query.Contains("published=1", StringComparison.Ordinal))
+{
+    <p role="status" class="ops-feedback">Exam published. Assigned students will see it in their test list.</p>
+}
+<div class="operations-controls">
+    <div class="field-group"><label for="schedule-date">Date</label><input id="schedule-date" type="date" @bind="Day" /></div>
+    <label class="ops-checkbox"><input type="checkbox" @bind="AllDates" /> Show all dates</label>
+</div>
+<GlassCard Title="Published exams">
+    <div class="table-wrap"><table class="glass-table">
+        <thead><tr><th>Exam</th><th>Date</th><th>Start (PKT)</th><th>Duration</th><th>Status</th><th>Actions</th></tr></thead>
+        <tbody>
+            @foreach (var exam in Rows.Where(e => AllDates || e.StartsAt.Date == Day.Date))
+            {
+                <tr><td><strong>@exam.Title</strong><small>@exam.Code</small></td><td>@exam.StartsAt.ToString("dd MMM yyyy")</td>
+                    <td>@exam.StartsAt.ToString("HH:mm")</td><td>@exam.Duration.TotalMinutes minutes</td><td>@exam.Status</td>
+                    <td>@if (exam.Status == ExamStatus.Scheduled && exam.StartsAt > DateTimeOffset.UtcNow)
+                    { <GlassButton OnClick="() => Edit(exam)">Edit schedule</GlassButton> <GlassButton OnClick="() => ConfirmCancel(exam)">Cancel exam</GlassButton> }</td></tr>
+            }
+        </tbody>
+    </table></div>
+    @if (!Rows.Any(e => AllDates || e.StartsAt.Date == Day.Date)) { <p class="ops-empty">No exams on this date.</p> }
+</GlassCard>
+@if (Feedback is not null) { <p class="ops-feedback" role="status">@Feedback</p> }
+<GlassModal Open="@(Selected is not null)" Title="@(Cancelling ? "Cancel exam" : "Edit scheduled exam")" OnClose="Close">
+    <ChildContent>
+        @if (Cancelling) { <p>Cancel @Selected?.Title for all assigned students?</p> }
+        else
+        {
+            <div class="field-group"><label for="edit-exam-title">Title</label><input id="edit-exam-title" @bind="Title" /></div>
+            <div class="field-group"><label for="edit-exam-code">Code</label><input id="edit-exam-code" @bind="Code" /></div>
+            <div class="field-group"><label for="edit-exam-subject">Subject</label><input id="edit-exam-subject" @bind="Subject" /></div>
+            <div class="field-group"><label for="edit-exam-instructions">Instructions</label><textarea id="edit-exam-instructions" @bind="Instructions"></textarea></div>
+            <div class="field-group"><label for="edit-exam-date">Date</label><input id="edit-exam-date" type="date" @bind="StartDate" /></div>
+            <div class="field-group"><label for="edit-exam-time">Start time (PKT)</label><input id="edit-exam-time" type="time" @bind="StartTime" /></div>
+            <div class="field-group"><label for="edit-exam-duration">Duration (minutes)</label><input id="edit-exam-duration" type="number" min="1" max="720" @bind="Duration" /></div>
+        }
+        @if (Error is not null) { <p class="form-error" role="alert">@Error</p> }
+    </ChildContent>
+    <Actions><GlassButton OnClick="Close">Back</GlassButton><GlassButton Variant="@(Cancelling ? "danger" : "primary")" OnClick="Save">@(Cancelling ? "Confirm cancellation" : "Save schedule")</GlassButton></Actions>
+</GlassModal>
+@code {
+    private DateTime Day = DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(5)).Date;
+    private bool AllDates = true;
+    private IReadOnlyList<Exam> Rows = [];
+    private Exam? Selected;
+    private bool Cancelling;
+    private string Title = "", Code = "", Subject = "", Instructions = "";
+    private int Duration;
+    private DateOnly StartDate;
+    private TimeOnly StartTime;
+    private string? Error, Feedback;
+    protected override Task OnInitializedAsync() => Reload();
+    private async Task Reload() => Rows = Scope.Apply(await Exams.GetExamsAsync()).Where(e => e.Status != ExamStatus.Draft).ToArray();
+    private void Edit(Exam exam)
+    {
+        Selected = exam;
+        (Title, Code, Subject, Instructions, Duration) = (exam.Title, exam.Code, exam.Subject, exam.Instructions, (int)exam.Duration.TotalMinutes);
+        StartDate = DateOnly.FromDateTime(exam.StartsAt.DateTime);
+        StartTime = TimeOnly.FromDateTime(exam.StartsAt.DateTime);
+    }
+    private void ConfirmCancel(Exam exam) { Selected = exam; Cancelling = true; }
+    private void Close() { Selected = null; Cancelling = false; Error = null; }
+    private async Task Save()
+    {
+        if (Selected is null) return;
+        try
+        {
+            if (Cancelling) await Repo.CancelScheduledExamAsync(Selected.Id);
+            else await Repo.UpdateScheduleAsync(Selected.Id, Title, Code, Subject, Instructions, new DateTimeOffset(StartDate.ToDateTime(StartTime), TimeSpan.FromHours(5)), Duration);
+            Feedback = Cancelling ? "Exam cancelled." : "Exam schedule saved.";
+            Close();
+            await Reload();
+        }
+        catch (ArgumentException ex) { Error = ex.Message; }
+    }
+}

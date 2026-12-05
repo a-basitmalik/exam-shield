@@ -2,6 +2,7 @@
 @using ExamShield.Web.Backend
 @using System.Globalization
 @inject ExamRepository Repo
+@inject ExamShield.Web.Backend.SubjectScope Scope
 
 <PageTitle>Marking · ExamShield</PageTitle>
 
@@ -53,7 +54,33 @@
                             {
                                 var text = ExamRepository.PlainText(Item.Text);
                                 @if (string.IsNullOrWhiteSpace(text)) { <p class="mk-muted">No answer given.</p> }
-                                else { <div class="mk-answer">@text</div><p class="mk-muted">@WordCount(Item.Text) words</p> }
+                                else
+                                {
+                                    <p class="mk-muted">@WordCount(Item.Text) words · mark each line right or wrong and add a comment; the candidate sees this beside their answer.</p>
+                                    <ol class="mk-lines">
+                                        @foreach (var line in Lines)
+                                        {
+                                            var n = Notes.GetValueOrDefault(line.Index);
+                                            <li class="mk-line @(n?.Kind)">
+                                                <div class="mk-line-text">@line.Text</div>
+                                                @if (Sheet?.Released != true)
+                                                {
+                                                    <div class="mk-line-tools">
+                                                        <button type="button" class="@(n?.Kind == "correct" ? "on ok" : null)" title="Correct" @onclick="() => SetKind(line.Index, Ok)">✓</button>
+                                                        <button type="button" class="@(n?.Kind == "wrong" ? "on bad" : null)" title="Wrong" @onclick="() => SetKind(line.Index, Bad)">✗</button>
+                                                        <button type="button" class="@(n?.Kind == "note" ? "on" : null)" title="Comment only" @onclick="() => SetKind(line.Index, Memo)">💬</button>
+                                                        @if (n is not null)
+                                                        {
+                                                            <input class="mk-line-input" placeholder="Comment on this line…" value="@n.Text" maxlength="500" @onchange="e => SetText(line.Index, e.Value?.ToString())" />
+                                                            <button type="button" title="Clear" @onclick="() => SetKind(line.Index, null)">×</button>
+                                                        }
+                                                    </div>
+                                                }
+                                                else if (n is not null) { <div class="mk-line-note @n.Kind">@(n.Kind == "correct" ? "✓ " : n.Kind == "wrong" ? "✗ " : "")@n.Text</div> }
+                                            </li>
+                                        }
+                                    </ol>
+                                }
                                 @if (Item.Accepted.Count > 0) { <p class="mk-muted">Accepted answers: @string.Join(", ", Item.Accepted)</p> }
                             }
                         </div>
@@ -112,13 +139,15 @@
                 <div class="mk-side-head"><strong>@Q.Number · @TypeName(Q.Type)</strong></div>
                 <div class="mk-grade">
                     <label for="grade">Grade</label>
-                    @if (Q.AutoMarked)
+                    @if (Sheet?.Released == true)
                     {
-                        <div class="mk-auto"><b>@(Item?.Awarded?.ToString("0.#") ?? "0")</b> / @Q.Marks<small>Marked automatically</small></div>
+                        <div class="mk-auto"><b>@(Item?.Awarded?.ToString("0.##") ?? "0")</b> / @Q.Marks<small>Result released</small></div>
+                        @if (Item?.Note is { } note) { <p>@note</p> }
                     }
                     else
                     {
-                        <div class="mk-grade-row"><input id="grade" type="number" min="0" max="@Q.Marks" step="0.5" @bind="Grade" @bind:event="oninput" /><span>/ @Q.Marks</span></div>
+                        @if (Q.AutoMarked) { <small>Automatically marked. You can adjust the mark before release.</small> }
+                        <div class="mk-grade-row"><input id="grade" type="number" min="0" max="@Q.Marks" step="0.01" @bind="Grade" @bind:event="oninput" /><span>/ @Q.Marks</span></div>
                         <label for="comment">Comment to candidate (optional)</label>
                         <textarea id="comment" rows="3" @bind="Comment"></textarea>
                         @if (Error is not null) { <p class="mk-error">@Error</p> }
@@ -183,6 +212,16 @@
     private string? Error { get; set; }
     private string? Saved { get; set; }
 
+    private const string Ok = "correct", Bad = "wrong", Memo = "note";
+    private Dictionary<int, ExamRepository.Annotation> Notes { get; set; } = new();
+    private IEnumerable<ExamRepository.AnnotatedLine> Lines => Item?.Lines ?? [];
+    private void SetKind(int line, string? kind)
+    {
+        if (kind is null) { Notes.Remove(line); return; }
+        Notes[line] = new ExamRepository.Annotation(line, kind, Notes.TryGetValue(line, out var o) ? o.Text : "");
+    }
+    private void SetText(int line, string? text) { if (Notes.TryGetValue(line, out var o)) Notes[line] = o with { Text = text ?? "" }; }
+
     private ExamRepository.GridRow? Row => Grid?.Rows.FirstOrDefault(r => r.AttemptId == AttemptId);
     private ExamRepository.GridQuestion? Q => Grid?.Questions.FirstOrDefault(q => q.Id == QuestionId);
     private ExamRepository.MarkingItem? Item => Sheet?.Items.FirstOrDefault(i => i.QuestionId == QuestionId);
@@ -194,7 +233,7 @@
 
     protected override async Task OnInitializedAsync()
     {
-        Exams = (await Repo.GetExamsAsync()).Where(e => e.Status != ExamStatus.Draft).ToList();
+        Exams = Scope.Apply(await Repo.GetExamsAsync()).Where(e => e.Status != ExamStatus.Draft).ToList();
         ExamId = Exams.FirstOrDefault(e => e.Status is ExamStatus.Running or ExamStatus.Completed)?.Id ?? Exams.FirstOrDefault()?.Id ?? Guid.Empty;
         await LoadExam();
     }
@@ -216,7 +255,8 @@
 
     private void SyncFields()
     {
-        Grade = Item?.Awarded; Comment = Item?.Note ?? ""; Error = null; Saved = null; Orig = null;
+        Grade = Item?.Awarded; Comment = Item?.Note ?? "";
+        Notes = (Item?.Lines ?? []).Where(l => l.Kind is not null).ToDictionary(l => l.Index, l => new ExamRepository.Annotation(l.Index, l.Kind!, l.Comment ?? "")); Error = null; Saved = null; Orig = null;
         if (Tab == "originality" && !IsText) Tab = "response";
         if (Tab == "originality") _ = LoadOriginality();
     }
@@ -245,7 +285,8 @@
     {
         if (Q is null || Grade is null || Grade < 0 || Grade > Q.Marks) { Error = $"Enter a grade from 0 to {Q?.Marks}."; return; }
         var number = Q.Number; var cand = Row?.Number;
-        await Repo.SetMarkAsync(AttemptId, QuestionId, Grade.Value, Comment);
+        try { await Repo.SetMarkAsync(AttemptId, QuestionId, Grade.Value, Comment, IsText ? Notes.Values.ToList() : null); }
+        catch (ArgumentException ex) { Error = ex.Message; return; }
         var keepQ = QuestionId; var keepA = AttemptId;
         Grid = await Repo.GetMarkingGridAsync(ExamId);
         AttemptId = keepA; QuestionId = keepQ;

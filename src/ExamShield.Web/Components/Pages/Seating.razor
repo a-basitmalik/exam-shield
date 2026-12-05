@@ -1,0 +1,168 @@
+@page "/admin/devices"
+@page "/admin/halls"
+@page "/admin/seating"
+@page "/examiner/seating"
+@page "/invigilator/seating"
+@using ExamShield.Web.Backend
+@inject ExamRepository Repo
+@inject AuthenticationStateProvider Auth
+@implements IDisposable
+
+<PageTitle>Seating and computers · ExamShield</PageTitle>
+<PageHeader Section="Exam operations" Title="Seating and computers" Description="Seats show the assigned student and the latest connection from the installed Desktop app." />
+
+<div class="operations-controls">
+    <div class="field-group"><label for="seating-hall">Hall</label>
+        <select id="seating-hall" @bind="HallId" @bind:after="Reload"><option value="@Guid.Empty">Choose a hall</option>
+            @foreach (var hall in Halls) { <option value="@hall.Id">@hall.Name (@hall.Capacity seats)</option> }
+        </select>
+    </div>
+    <div class="field-group"><label for="seating-exam">Exam roster</label>
+        <select id="seating-exam" @bind="ExamId" @bind:after="Reload"><option value="@Guid.Empty">No exam selected</option>
+            @foreach (var exam in Exams.Where(e => e.HallId == HallId)) { <option value="@exam.Id">@exam.Code · @exam.Title</option> }
+        </select>
+    </div>
+</div>
+
+@if (Admin)
+{
+    <details class="ops-detail">
+        <summary>Enroll a computer</summary>
+        <p>Generate a code and enter it in the Student app on that computer. The code can be used once and expires after 15 minutes.</p>
+        <GlassButton OnClick="IssueCode">Generate enrollment code</GlassButton>
+        @if (EnrollmentCode is not null) { <output class="record-link">@EnrollmentCode</output> }
+    </details>
+    <details class="ops-detail">
+        <summary>Create a hall</summary>
+        <div class="operations-controls" style="margin-top:16px">
+            <div class="field-group"><label for="hall-name">Name</label><input id="hall-name" @bind="Name" /></div>
+            <div class="field-group"><label for="hall-building">Building</label><input id="hall-building" @bind="Building" /></div>
+            <div class="field-group"><label for="hall-capacity">Seats</label><input id="hall-capacity" type="number" min="1" max="500" @bind="Capacity" /></div>
+            <GlassButton Variant="primary" OnClick="Create">Create hall</GlassButton>
+        </div>
+    </details>
+}
+@if (Feedback is not null) { <p role="status" class="ops-feedback">@Feedback</p> }
+@if (Admin && HallId != Guid.Empty) { <p><GlassButton OnClick="AutoLink">Link online computers to free seats automatically</GlassButton> <small>Computers that opened the Student app and contacted the server are approved and given the next free seat.</small></p> }
+
+<GlassCard Title="Seat plan" Class="operations-table">
+    @if (Seats.Count == 0) { <p class="ops-empty">Choose a hall with seats.</p> }
+    else
+    {
+        <div class="seat-plan">
+            @foreach (var seat in Seats)
+            {
+                <div class="seat-card">
+                    <strong>@seat.Label</strong>
+                    <StatusBadge Tone="@(seat.Connection == "Connected" ? "ready" : seat.Connection == "Offline" ? "critical" : "neutral")">@seat.Connection</StatusBadge>
+                    <span>@(seat.Device ?? "No computer linked")</span>
+                    @if (seat.Candidate is not null) { <small>@seat.Roll · @seat.Candidate</small> }
+                    @if (Admin)
+                    {
+                        <label class="field-group"><span class="sr-only">Computer for @seat.Label</span>
+                            <select aria-label="@($"Computer for {seat.Label}")" value="@seat.DeviceId" @onchange="e => Link(seat.Id, e.Value?.ToString())">
+                                <option value="">Unlinked</option>
+                                @foreach (var computer in Computers.Where(c => c.Id == seat.DeviceId || Seats.All(s => s.DeviceId != c.Id)))
+                                {
+                                    <option value="@computer.Id">@computer.Name</option>
+                                }
+                            </select>
+                        </label>
+                    }
+                </div>
+            }
+        </div>
+    }
+</GlassCard>
+
+<GlassCard Title="Registered computers" Class="operations-table">
+    <div class="table-wrap">
+        <table class="glass-table">
+            <thead><tr><th>Computer</th><th>Platform</th><th>App version</th><th>Connection</th><th>Registration</th><th>Last contact (PKT)</th></tr></thead>
+            <tbody>
+                @foreach (var computer in Computers)
+                {
+                    <tr><td>@computer.Name</td><td>@computer.Platform</td><td>@computer.Version</td>
+                        <td><StatusBadge Tone="@(computer.Online ? "ready" : "critical")">@(computer.Online ? "Connected" : "Offline")</StatusBadge></td>
+                        <td>@computer.Status</td>
+                        <td>@DateTimeOffset.FromUnixTimeMilliseconds(computer.LastSeenMs).ToOffset(TimeSpan.FromHours(5)).ToString("dd MMM HH:mm:ss")</td></tr>
+                }
+            </tbody>
+        </table>
+        @if (Computers.Count == 0) { <p class="ops-empty">Computers appear after the ExamShield Student app opens and contacts this server.</p> }
+    </div>
+</GlassCard>
+
+@code {
+    private List<ExamRepository.HallPlan> Halls = [];
+    private List<ExamRepository.SeatPlan> Seats = [];
+    private List<ExamRepository.Workstation> Computers = [];
+    private List<Exam> Exams = [];
+    private Guid HallId, ExamId;
+    private bool Admin;
+    private string Actor = "Administrator", Name = "", Building = "";
+    private int Capacity = 8;
+    private string? Feedback;
+    private string? EnrollmentCode;
+    private Timer? _timer;
+    private bool _busy;
+
+    protected override async Task OnInitializedAsync()
+    {
+        var user = (await Auth.GetAuthenticationStateAsync()).User;
+        Admin = user.IsInRole(nameof(Role.SuperAdmin));
+        Actor = user.Identity?.Name ?? "Administrator";
+        Halls = await Repo.GetHallPlansAsync();
+        HallId = Halls.FirstOrDefault()?.Id ?? Guid.Empty;
+        await Reload();
+        _timer = new Timer(state => { _ = InvokeAsync(async () => { await Reload(); StateHasChanged(); }); }, null, 4000, 4000);
+    }
+
+    private async Task Reload()
+    {
+        if (_busy) return;
+        _busy = true;
+        try
+        {
+            var hall = HallId;
+            var exams = (await Repo.GetExamsAsync()).Where(e => e.Status is not (ExamStatus.Draft or ExamStatus.Cancelled)).ToList();
+            if (!exams.Any(e => e.Id == ExamId && e.HallId == hall)) ExamId = Guid.Empty;
+            var seats = await Repo.GetSeatPlansAsync(hall, ExamId == Guid.Empty ? null : ExamId);
+            var computers = await Repo.GetWorkstationsAsync();
+            if (hall == HallId) (Exams, Seats, Computers) = (exams, seats, computers);
+        }
+        finally { _busy = false; }
+    }
+
+    private async Task Create()
+    {
+        if (!Admin) return;
+        try
+        {
+            HallId = await Repo.CreateHallAsync(Name, Building, Capacity);
+            Halls = await Repo.GetHallPlansAsync();
+            Feedback = "Hall and seats created.";
+            await Reload();
+        }
+        catch (ArgumentException ex) { Feedback = ex.Message; }
+    }
+
+    private async Task AutoLink()
+    {
+        var n = await Repo.AutoLinkWorkstationsAsync(HallId, Actor);
+        Feedback = n == 0 ? "No unlinked online computers or no free seats." : $"{n} computer(s) approved and linked to seats.";
+        await Reload();
+    }
+
+    private async Task IssueCode() => EnrollmentCode = await Repo.IssueDeviceEnrollmentAsync(Actor);
+
+    private async Task Link(Guid seat, string? value)
+    {
+        if (!Admin) return;
+        Guid? device = Guid.TryParse(value, out var id) ? id : null;
+        Feedback = await Repo.LinkWorkstationAsync(seat, device, Actor)
+            ? "Seat updated." : "The computer is already assigned or is in use during an exam.";
+        await Reload();
+    }
+    public void Dispose() => _timer?.Dispose();
+}

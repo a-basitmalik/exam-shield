@@ -1,0 +1,130 @@
+@page "/admin"
+@page "/admin/exams"
+@page "/admin/reports"
+@page "/admin/submissions"
+@page "/examiner"
+@page "/examiner/submissions"
+@page "/invigilator/submissions"
+@page "/invigilator/report"
+@using ExamShield.Web.Backend
+@inject ExamRepository Repo
+@inject ExamShield.Web.Backend.SubjectScope Scope
+@inject NavigationManager Navigation
+@inject DemoStore Store
+@implements IDisposable
+
+<PageTitle>Submissions · ExamShield</PageTitle>
+<PageHeader Section="Exam operations" Title="Submissions" Description="Check who submitted, who is still working, and who is missing. Download records as they become available." />
+
+<div class="operations-controls">
+    <div class="field-group"><label for="submission-exam">Exam</label>
+        <select id="submission-exam" @bind="ExamId" @bind:after="Reload">
+            <option value="@Guid.Empty">Choose an exam</option>
+            @foreach (var exam in Exams) { <option value="@exam.Id">@exam.Code · @exam.Title</option> }
+        </select>
+    </div>
+    <div class="field-group"><label for="submission-state">Status</label>
+        <select id="submission-state" @bind="Filter"><option>All</option><option>Submitted</option><option>Partly done</option><option>In progress</option><option>Missing</option><option>Not started</option><option>Awaiting start</option></select>
+    </div>
+    <div class="field-group"><label for="submission-search">Student</label><input id="submission-search" placeholder="Name or roll number" @bind="Search" @bind:event="oninput" /></div>
+</div>
+
+@if (ExamId != Guid.Empty)
+{
+    <div class="stat-grid compact-stats">
+        <StatTile Icon="check" Label="Submitted" Value="@Rows.Count(r => Category(r) == "Submitted").ToString()" />
+        <StatTile Icon="edit" Label="Partly done" Value="@Rows.Count(r => Category(r) == "Partly done").ToString()" />
+        <StatTile Icon="offline" Label="Missing" Value="@Rows.Count(r => Category(r) == "Missing").ToString()" />
+    </div>
+}
+
+<GlassCard Title="Assigned students" Class="operations-table">
+    <div class="table-wrap">
+        <table class="glass-table">
+            <thead><tr><th>Roll number</th><th>Student</th><th>Status</th><th>Answers on server</th><th>Submitted at (PKT)</th><th>Records</th></tr></thead>
+            <tbody>
+                @foreach (var row in VisibleRows)
+                {
+                    <tr>
+                        <td>@row.Number</td><td>@row.Name</td>
+                        <td><StatusBadge Tone="@(Category(row) == "Submitted" ? "ready" : Category(row) == "Missing" ? "critical" : "neutral")">@Category(row)</StatusBadge>
+                            @if (row.State is "Offline" or "Locked") { <small>@row.State</small> }
+                        </td>
+                        <td>@row.Answered / @row.Total</td>
+                        <td>@(row.SubmittedMs is long ms ? DateTimeOffset.FromUnixTimeMilliseconds(ms).ToOffset(TimeSpan.FromHours(5)).ToString("dd MMM HH:mm:ss") : "—")</td>
+                        <td>
+                            @if (row.AttemptId is Guid id)
+                            {
+                                @foreach (var item in Archives.Where(a => a.AttemptId == id))
+                                {
+                                    if (item.Ready) { <a class="record-link" href="@($"/api/staff/submissions/{item.Id}/pdf")">PDF@(item.Revision > 1 ? $" · v{item.Revision}" : "")</a> }
+                                    else { <small>PDF processing</small> }
+                                }
+                                @foreach (var recovery in Recoveries.GetValueOrDefault(id) ?? [])
+                                {
+                                    <a class="record-link" href="@($"/api/staff/submissions/recoveries/{recovery}")">Recovered JSON</a>
+                                }
+                            }
+                        </td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+        @if (!VisibleRows.Any()) { <p class="ops-empty">@(ExamId == Guid.Empty ? "Choose an exam to view its roster." : "No students match this view.")</p> }
+    </div>
+</GlassCard>
+
+@code {
+    private Guid ExamId;
+    private List<Exam> Exams = [];
+    private List<ExamRepository.MonitorRow> Rows = [];
+    private List<ExamRepository.ArchiveLink> Archives = [];
+    private Dictionary<Guid, List<Guid>> Recoveries = [];
+    private string Filter = "All", Search = "";
+    private Timer? _timer;
+    private bool _busy;
+
+    private IEnumerable<ExamRepository.MonitorRow> VisibleRows => Rows.Where(r =>
+        (Filter == "All" || Filter == Category(r)) && (r.Name + " " + r.Number).Contains(Search, StringComparison.OrdinalIgnoreCase));
+
+    private static string Category(ExamRepository.MonitorRow row) => row.State switch
+    {
+        "Submitted" or "Auto-submitted" => "Submitted",
+        "Absent" => "Missing",
+        "Awaiting start" or "Not started" => row.State,
+        _ => row.Answered > 0 && row.Answered < row.Total ? "Partly done" : "In progress"
+    };
+
+    protected override async Task OnInitializedAsync()
+    {
+        var path = new Uri(Navigation.Uri).AbsolutePath;
+        IEnumerable<Exam> visible;
+        if (path.StartsWith("/invigilator", StringComparison.OrdinalIgnoreCase) && Store.CurrentUser is { Role: not Role.SuperAdmin } me)
+        {
+            var mine = await Repo.GetInvigilatorExamIdsAsync(me.Id);
+            visible = (await Repo.GetExamsAsync()).Where(e => mine.Contains(e.Id));
+        }
+        else visible = Scope.Apply(await Repo.GetExamsAsync());
+        Exams = visible.Where(e => e.Status is not (ExamStatus.Draft or ExamStatus.Cancelled)).OrderByDescending(e => e.StartsAt).ToList();
+        ExamId = Exams.FirstOrDefault(e => e.Status == ExamStatus.Running)?.Id ?? Exams.FirstOrDefault()?.Id ?? Guid.Empty;
+        await Reload();
+        _timer = new Timer(_ => _ = InvokeAsync(async () => { await Reload(); StateHasChanged(); }), null, 4000, 4000);
+    }
+
+    private async Task Reload()
+    {
+        if (_busy) return;
+        _busy = true;
+        try
+        {
+            var id = ExamId;
+            var rows = await Repo.GetMonitorAsync(id);
+            var archives = await Repo.GetArchiveLinksAsync(id);
+            var recoveries = await Repo.GetRecoveryLinksAsync(id);
+            if (id == ExamId) (Rows, Archives, Recoveries) = (rows, archives, recoveries);
+        }
+        finally { _busy = false; }
+    }
+
+    public void Dispose() => _timer?.Dispose();
+}

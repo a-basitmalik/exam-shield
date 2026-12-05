@@ -1,0 +1,119 @@
+@page "/admin/live"
+@using ExamShield.Web.Backend
+@implements IDisposable
+@inject ExamRepository Repo
+@inject DemoStore Store
+
+<PageTitle>Live monitoring · ExamShield</PageTitle>
+<PageHeader Section="Administrator" Title="Live monitoring" Description="Pick an exam to see every student enrolled in its subject, who is online, and the invigilators looking after it. Open any online person's camera and microphone." />
+
+<div class="operations-controls">
+    <div class="field-group"><label for="live-search">Find an exam</label><input id="live-search" @bind="Search" @bind:event="oninput" placeholder="Title, code or subject" /></div>
+</div>
+
+<div class="exam-bars">
+    @foreach (var exam in Visible)
+    {
+        var counts = Counts.GetValueOrDefault(exam.Id);
+        <button type="button" class="exam-bar @(exam.Id == ExamId ? "selected" : null)" @onclick="() => Choose(exam.Id)">
+            <span><strong>@exam.Title</strong><small>@exam.Code · @exam.Subject · @exam.StartsAt.ToOffset(TimeSpan.FromHours(5)).ToString("dd MMM, HH:mm")</small></span>
+            <span class="bar-meta">
+                <StatusBadge Tone="@(exam.Status == ExamStatus.Running ? "ready" : "neutral")">@exam.Status</StatusBadge>
+                <span><span class="online-dot @(counts.Online > 0 ? "on" : null)"></span>@counts.Online online of @counts.Total students</span>
+            </span>
+        </button>
+    }
+    @if (!Visible.Any()) { <p class="ops-empty">No exams yet. Create one from the examiner portal.</p> }
+</div>
+
+@if (Selected is not null)
+{
+    <div class="live-grid">
+        <GlassCard Title="Invigilators" Eyebrow="@Selected.Title">
+            @if (Invigilators.Count == 0) { <p class="ops-empty">No invigilators yet. Create invigilator accounts, or mark an examiner as “also invigilates”, in Accounts.</p> }
+            @foreach (var person in Invigilators)
+            {
+                <div class="invigilator-pick">
+                    <input type="checkbox" aria-label="@("Assign " + person.Name)" checked="@Assigned.Contains(person.Id)" @onchange="e => Toggle(person.Id, (bool)e.Value!)" />
+                    <span class="grow"><strong><span class="online-dot @(person.Online ? "on" : null)"></span>@person.Name</strong>
+                        <small>@(person.Role == Role.Examiner ? "Examiner + invigilator" : "Invigilator") · @(person.Online ? "Online" : person.LastSeenMs > 0 ? "Last seen " + Ago(person.LastSeenMs) : "Never signed in")@(string.IsNullOrEmpty(person.Subjects) ? "" : " · " + person.Subjects.Replace(";", ", "))</small></span>
+                    <GlassButton Disabled="@(!person.Online)" OnClick="() => WatchStaff(person)">Camera</GlassButton>
+                </div>
+            }
+            <div class="inline-actions"><GlassButton Variant="primary" OnClick="SaveAssignments">Save assigned invigilators</GlassButton>
+                @if (Feedback is not null) { <span role="status" class="ops-feedback">@Feedback</span> }</div>
+        </GlassCard>
+        <GlassCard Title="@($"Students enrolled in {Selected.Subject}")" Eyebrow="@($"{Students.Count(s => s.Online)} online of {Students.Count}")">
+            <div class="field-group"><label for="live-student">Find a student</label><input id="live-student" @bind="StudentSearch" @bind:event="oninput" placeholder="Name or roll number" /></div>
+            <div class="table-wrap"><table class="glass-table">
+                <thead><tr><th>Roll</th><th>Student</th><th>Status</th><th>Exam</th><th></th></tr></thead>
+                <tbody>
+                @foreach (var s in Students.Where(x => $"{x.Number} {x.Name}".Contains(StudentSearch, StringComparison.OrdinalIgnoreCase)).OrderByDescending(x => x.Online).ThenBy(x => x.Number))
+                {
+                    <tr><td>@s.Number</td><td>@s.Name</td>
+                        <td><span class="online-dot @(s.Online ? "on" : null)"></span>@(s.Online ? "Online" : "Offline")</td><td>@s.State</td>
+                        <td><GlassButton Disabled="@(!s.Online)" OnClick="() => WatchStudent(s)">Watch live</GlassButton></td></tr>
+                }
+                </tbody>
+            </table></div>
+            @if (Students.Count == 0) { <p class="ops-empty">No students are enrolled in this subject. Add the subject to students in Accounts.</p> }
+        </GlassCard>
+    </div>
+}
+<LiveViewModal Open="WatchOpen" Kind="@WatchKind" TargetId="WatchId" Name="@WatchName" OnClose="() => WatchOpen = false" />
+
+@code {
+    private List<Exam> Exams = [];
+    private Guid ExamId;
+    private string Search = "", StudentSearch = "", WatchKind = "candidate", WatchName = "";
+    private Guid WatchId;
+    private bool WatchOpen;
+    private string? Feedback;
+    private Dictionary<Guid, (int Online, int Total)> Counts = new();
+    private List<ExamRepository.SubjectStudent> Students = [];
+    private List<ExamRepository.StaffMember> Invigilators = [];
+    private HashSet<Guid> Assigned = [];
+    private System.Threading.Timer? timer;
+    private Exam? Selected => Exams.FirstOrDefault(e => e.Id == ExamId);
+    private IEnumerable<Exam> Visible => Exams.Where(e => $"{e.Title} {e.Code} {e.Subject}".Contains(Search, StringComparison.OrdinalIgnoreCase));
+
+    protected override async Task OnInitializedAsync()
+    {
+        Exams = (await Repo.GetExamsAsync()).Where(e => e.Status is not (ExamStatus.Draft or ExamStatus.Cancelled)).OrderByDescending(e => e.StartsAt).ToList();
+        ExamId = Exams.FirstOrDefault(e => e.Status == ExamStatus.Running)?.Id ?? Exams.FirstOrDefault()?.Id ?? Guid.Empty;
+        await LoadAssignments();
+        await Refresh();
+        timer = new System.Threading.Timer(_ => InvokeAsync(async () => { await Refresh(); StateHasChanged(); }), null, 4000, 4000);
+    }
+
+    private async Task LoadAssignments() => Assigned = ExamId == Guid.Empty ? [] : (await Repo.GetExamInvigilatorIdsAsync(ExamId)).ToHashSet();
+
+    private async Task Refresh()
+    {
+        Invigilators = await Repo.GetInvigilatorsAsync();
+        Students = ExamId == Guid.Empty ? [] : await Repo.GetSubjectStudentsAsync(ExamId);
+        foreach (var exam in Exams.Take(40))
+        {
+            var list = exam.Id == ExamId ? Students : await Repo.GetSubjectStudentsAsync(exam.Id);
+            Counts[exam.Id] = (list.Count(s => s.Online), list.Count);
+        }
+    }
+
+    private async Task Choose(Guid id) { ExamId = id; Feedback = null; await LoadAssignments(); await Refresh(); }
+    private void Toggle(Guid id, bool on) { if (on) Assigned.Add(id); else Assigned.Remove(id); }
+    private async Task SaveAssignments()
+    {
+        await Repo.SetExamInvigilatorsAsync(ExamId, Assigned, Store.CurrentUser?.DisplayName ?? "Administrator");
+        Feedback = $"{Assigned.Count} invigilator(s) assigned.";
+    }
+    private void WatchStaff(ExamRepository.StaffMember p) => Watch(StaffKind, p.Id, p.Name);
+    private void WatchStudent(ExamRepository.SubjectStudent s) => Watch(CandidateKind, s.Id, s.Name);
+    private const string StaffKind = "staff", CandidateKind = "candidate";
+    private void Watch(string kind, Guid id, string name) { WatchKind = kind; WatchId = id; WatchName = name; WatchOpen = true; }
+    private static string Ago(long ms)
+    {
+        var s = Math.Max(0, (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - ms) / 1000);
+        return s < 3600 ? $"{Math.Max(1, s / 60)} min ago" : s < 86400 ? $"{s / 3600} h ago" : $"{s / 86400} d ago";
+    }
+    public void Dispose() => timer?.Dispose();
+}

@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Download ExamShield Student</title>
+<link rel="icon" href="/favicon.svg">
+<style>
+  :root { --ink:#0f172a; --muted:#475569; --line:#e2e8f0; --brand:#4f46e5; --brand2:#06b6d4; --bg:#f8fafc; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: Inter, "Segoe UI", system-ui, -apple-system, Arial, sans-serif; color:var(--ink); background:var(--bg); font-size:15px; line-height:1.5; }
+  a { color: inherit; }
+  .hero { position:relative; overflow:hidden; color:#fff; padding:28px 24px 120px; background: radial-gradient(1100px 500px at 85% -10%, #22d3ee55, transparent 60%), radial-gradient(900px 500px at 0% 0%, #818cf8aa, transparent 55%), linear-gradient(135deg,#1e1b4b,#312e81 55%,#0e7490); }
+  nav { max-width:1060px; margin:0 auto; display:flex; align-items:center; justify-content:space-between; }
+  .brand { display:flex; align-items:center; gap:10px; font-weight:700; font-size:1.05rem; text-decoration:none; }
+  .brand svg { width:28px; height:28px; }
+  .nav-links { display:flex; gap:10px; }
+  .pill { display:inline-flex; align-items:center; gap:8px; padding:8px 16px; border-radius:999px; border:1px solid #ffffff44; background:#ffffff14; color:#fff; text-decoration:none; font-size:.85rem; font-weight:600; backdrop-filter: blur(6px); }
+  .pill:hover { background:#ffffff26; }
+  .hero-inner { max-width:760px; margin:70px auto 0; text-align:center; }
+  .badge { display:inline-block; padding:5px 14px; border-radius:999px; background:#ffffff1f; border:1px solid #ffffff33; font-size:.78rem; font-weight:600; letter-spacing:.04em; }
+  h1 { font-size:clamp(2rem,5vw,3.1rem); line-height:1.1; margin:18px 0 14px; letter-spacing:-.02em; }
+  .hero p { margin:0 auto; max-width:600px; color:#e0e7ff; font-size:1.05rem; }
+  main { max-width:1060px; margin:-84px auto 0; padding:0 24px 60px; position:relative; }
+  .cards { display:grid; grid-template-columns:repeat(3,1fr); gap:18px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:22px; padding:26px 24px; box-shadow:0 18px 40px -22px #1e1b4b55; display:flex; flex-direction:column; }
+  .card.rec { border-color:#818cf8; box-shadow:0 0 0 3px #818cf833, 0 18px 40px -22px #1e1b4b66; }
+  .tag { align-self:flex-start; font-size:.7rem; font-weight:700; letter-spacing:.06em; text-transform:uppercase; color:#4338ca; background:#eef2ff; padding:3px 10px; border-radius:999px; margin-bottom:14px; visibility:hidden; }
+  .card.rec .tag { visibility:visible; }
+  .icon { width:52px; height:52px; border-radius:16px; display:grid; place-items:center; color:#fff; margin-bottom:14px; background:linear-gradient(135deg,var(--brand),var(--brand2)); }
+  .icon svg { width:28px; height:28px; }
+  .card h2 { margin:0 0 4px; font-size:1.2rem; }
+  .card .sub { color:var(--muted); font-size:.88rem; margin:0 0 16px; min-height:2.9em; }
+  .meta { list-style:none; margin:0 0 20px; padding:0; color:var(--muted); font-size:.82rem; display:grid; gap:6px; }
+  .meta b { color:var(--ink); font-weight:600; }
+  .btn { margin-top:auto; display:flex; align-items:center; justify-content:center; gap:10px; padding:13px 18px; border-radius:999px; background:linear-gradient(135deg,var(--brand),#6366f1); color:#fff; font-weight:700; text-decoration:none; font-size:.95rem; box-shadow:0 10px 22px -10px #4f46e5; transition:transform .15s, box-shadow .15s; }
+  .btn:hover { transform:translateY(-1px); box-shadow:0 14px 26px -10px #4f46e5; }
+  .btn svg { width:18px; height:18px; }
+  .hash { margin-top:12px; font-size:.7rem; color:#64748b; word-break:break-all; }
+  .hash summary { cursor:pointer; }
+  .steps { display:grid; grid-template-columns:repeat(3,1fr); gap:18px; margin-top:34px; }
+  .step { background:#fff; border:1px solid var(--line); border-radius:18px; padding:20px; }
+  .step span { display:inline-grid; place-items:center; width:30px; height:30px; border-radius:50%; background:#eef2ff; color:#4338ca; font-weight:700; margin-bottom:10px; }
+  .step h3 { margin:0 0 6px; font-size:1rem; } .step p { margin:0; color:var(--muted); font-size:.88rem; }
+  .note { margin-top:26px; padding:18px 20px; border-radius:18px; background:#ecfeff; border:1px solid #a5f3fc; color:#155e75; font-size:.88rem; }
+  .note b { color:#164e63; }
+  footer { text-align:center; color:#64748b; font-size:.8rem; padding:0 24px 40px; }
+  @media (max-width: 860px) { .cards, .steps { grid-template-columns:1fr; } .hero { padding-bottom:100px; } .hero-inner { margin-top:44px; } }
+</style>
+</head>
+<body>
+<header class="hero">
+  <nav>
+    <a class="brand" href="/"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round"><path d="M12 3 4 6v6c0 4.4 3.4 8.4 8 9 4.6-.6 8-4.6 8-9V6l-8-3z"/><path d="m8.5 12 2.5 2.5 4.5-5" stroke-linecap="round"/></svg>ExamShield</a>
+    <div class="nav-links"><a class="pill" href="/candidate/">Student sign-in</a><a class="pill" href="/login">Staff sign-in</a></div>
+  </nav>
+  <div class="hero-inner">
+    <span class="badge">SECURE EXAM APP</span>
+    <h1>Download ExamShield Student</h1>
+    <p>Sit your exam in a secure, distraction-free window. Your answers are saved on your computer and the server as you go, so power or internet loss won’t lose your work.</p>
+  </div>
+</header>
+<main>
+  <section class="cards" aria-label="Downloads">
+    <article class="card" id="card-win">
+      <span class="tag">Recommended for your device</span>
+      <div class="icon"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 5.5 10.5 4.4v7.1H3V5.5Zm8.5-1.2L21 3v8.5h-9.5V4.3ZM3 12.5h7.5v7.1L3 18.5v-6Zm8.5 0H21V21l-9.5-1.3v-7.2Z"/></svg></div>
+      <h2>Windows</h2>
+      <p class="sub">Windows 10 and 11 · 64-bit (x64)</p>
+      <ul class="meta"><li><b>Version</b> 1.1.0</li><li><b>Size</b> 50 MB (single file, no install)</li><li><b>Needs</b> Microsoft Edge WebView2 (built into Windows 11)</li></ul>
+      <a class="btn" href="/downloads/ExamShield-Student-1.1.0-Windows-x64.exe" download><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 20h14"/></svg>Download for Windows</a>
+      <details class="hash"><summary>SHA-256 checksum</summary>7f1c4b48b3b04d82f4cd0db848a8d218e3a1eeec92bfc47ed42d0e34d01e6ef6</details>
+    </article>
+    <article class="card" id="card-arm">
+      <span class="tag">Recommended for your device</span>
+      <div class="icon"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M16.4 12.7c0-2.3 1.9-3.4 2-3.5-1.1-1.6-2.8-1.8-3.4-1.8-1.4-.1-2.800.9-3.500.9-.7 0-1.800-.8-3-.8-1.500 0-3 .9-3.800 2.300-1.600 2.800-.4 7 1.200 9.200.8 1.100 1.700 2.300 2.900 2.300 1.200 0 1.600-.7 3-.7s1.800.7 3 .7c1.300 0 2.100-1.100 2.800-2.200.9-1.300 1.300-2.500 1.300-2.600-.1 0-2.500-1-2.500-3.800ZM14.200 6.100c.6-.8 1.100-1.900.9-3-.9 0-2.100.6-2.700 1.400-.6.700-1.100 1.800-1 2.900 1.100.1 2.200-.5 2.800-1.300Z"/></svg></div>
+      <h2>macOS · Apple Silicon</h2>
+      <p class="sub">MacBook / iMac / Mac mini with M1, M2, M3 or M4</p>
+      <ul class="meta"><li><b>Version</b> 1.3.0</li><li><b>Size</b> 0.4 MB</li><li><b>Needs</b> macOS 13 Ventura or later</li></ul>
+      <a class="btn" href="/downloads/ExamShield-Student-1.3.0-macOS-arm64.zip" download><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 20h14"/></svg>Download for Apple Silicon</a>
+      <details class="hash"><summary>SHA-256 checksum</summary>0e5c95dd987bd8937d279d8f4d4461edc26ac714dda9ae952796f8f1c7aa0208</details>
+    </article>
+    <article class="card" id="card-intel">
+      <span class="tag">Recommended for your device</span>
+      <div class="icon"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M16.4 12.7c0-2.3 1.9-3.4 2-3.5-1.1-1.6-2.8-1.8-3.4-1.8-1.4-.1-2.800.9-3.500.9-.7 0-1.800-.8-3-.8-1.500 0-3 .9-3.800 2.300-1.600 2.800-.4 7 1.200 9.200.8 1.100 1.700 2.300 2.900 2.300 1.200 0 1.600-.7 3-.7s1.800.7 3 .7c1.300 0 2.100-1.100 2.800-2.200.9-1.300 1.300-2.500 1.300-2.600-.1 0-2.500-1-2.500-3.800ZM14.200 6.100c.6-.8 1.100-1.900.9-3-.9 0-2.100.6-2.700 1.400-.6.700-1.100 1.800-1 2.900 1.100.1 2.200-.5 2.800-1.300Z"/></svg></div>
+      <h2>macOS · Intel</h2>
+      <p class="sub">Intel-based Macs (2020 and earlier)</p>
+      <ul class="meta"><li><b>Version</b> 1.3.0</li><li><b>Size</b> 0.4 MB</li><li><b>Needs</b> macOS 13 Ventura or later</li></ul>
+      <a class="btn" href="/downloads/ExamShield-Student-1.3.0-macOS-x64.zip" download><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 20h14"/></svg>Download for Intel</a>
+      <details class="hash"><summary>SHA-256 checksum</summary>6f8317fe190f66ad2bf936af56be09e680c205b22ad7a5498b32f9aed1b98386</details>
+    </article>
+  </section>
+
+  <section class="steps" aria-label="How to install">
+    <div class="step"><span>1</span><h3>Download</h3><p>Pick the version for your computer (Windows: one .exe file; Mac: unzip the download). Not sure which Mac you have? Apple menu → About This Mac: “Apple M…” is Apple Silicon, “Intel” is Intel.</p></div>
+    <div class="step"><span>2</span><h3>Open the app</h3><p><b>Windows:</b> double-click the downloaded .exe (choose “More info → Run anyway” if SmartScreen asks). <b>Mac:</b> right-click the app → Open the first time.</p></div>
+    <div class="step"><span>3</span><h3>Sign in</h3><p>Use the username and password from your invigilator. The app asks for a camera photo and a quick microphone check, then lists your tests.</p></div>
+  </section>
+
+  <div class="note"><b>During an exam</b> the app fills the screen and other windows and shortcuts are blocked. Close it only after you submit or log out. Need help? Ask your invigilator — they can also open the exam in the browser version at <a href="/candidate/"><b>/candidate</b></a> if your computer can’t run the app.</div>
+</main>
+<footer>© ExamShield · Secure examination platform</footer>
+<script>
+  const ua = navigator.userAgent, plat = (navigator.userAgentData?.platform || navigator.platform || '').toLowerCase();
+  let id = null;
+  if (/win/.test(plat) || /Windows/.test(ua)) id = 'card-win';
+  else if (/mac/.test(plat) || /Macintosh/.test(ua)) {
+    id = 'card-arm';
+    try {
+      const gl = document.createElement('canvas').getContext('webgl'), r = gl && gl.getExtension('WEBGL_debug_renderer_info') && gl.getParameter(gl.getExtension('WEBGL_debug_renderer_info').UNMASKED_RENDERER_WEBGL);
+      if (r && /Intel/i.test(r) && !/Apple/i.test(r)) id = 'card-intel';
+    } catch { /* default to Apple Silicon */ }
+  }
+  if (id) { const c = document.getElementById(id); c.classList.add('rec'); c.parentElement.prepend(c); }
+</script>
+</body>
+</html>

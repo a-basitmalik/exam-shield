@@ -21,3 +21,7 @@ docs/phase2/manual-tests.json
 *.utm
 App_Data/
 clients/macos/build/
+
+# Build outputs and generated files (large binaries, demo logins)
+output/
+outputs/

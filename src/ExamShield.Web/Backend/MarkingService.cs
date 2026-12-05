@@ -100,7 +100,7 @@ public sealed partial class ExamRepository
     }
 
     // ================================================================== candidate result
-    public sealed record ResultItem(int Number, string Type, string Stem, int Marks, double Awarded, string YourAnswer, string? CorrectAnswer, string? Comment, string? Explanation);
+    public sealed record ResultItem(int Number, string Type, string Stem, int Marks, double Awarded, string YourAnswer, string? Comment, IReadOnlyList<AnnotatedLine>? Lines = null);
     public sealed record CandidateResult(string Code, string Title, double Score, int Total, long? SubmittedMs, string? ReceiptCode, IReadOnlyList<ResultItem> Items);
 
     public Task<CandidateResult?> GetCandidateResultAsync(Guid candidateId, Guid attemptId) => Read(async db =>
@@ -120,29 +120,63 @@ public sealed partial class ExamRepository
             string yours = type is QuestionType.SingleChoice or QuestionType.MultipleChoice or QuestionType.TrueFalse
                 ? string.Join(", ", opts.Where(o => sel.Contains(o.Id)).Select(o => o.Text))
                 : PlainText(r?.Text);
-            string? correct = type switch
-            {
-                QuestionType.SingleChoice or QuestionType.MultipleChoice or QuestionType.TrueFalse => string.Join(", ", opts.Where(o => o.IsCorrect).Select(o => o.Text)),
-                QuestionType.Numeric => string.Join(" or ", Accepted(q)) + (q.Tolerance is > 0 ? $" (± {q.Tolerance})" : ""),
-                QuestionType.ShortAnswer when Accepted(q).Count > 0 => string.Join(" / ", Accepted(q)),
-                _ => null,
-            };
-            return new ResultItem(i + 1, type.ToString(), q.Stem, q.Marks, r?.Awarded ?? 0, yours, correct, r?.MarkerNote, q.Explanation);
+            var isChoice = type is QuestionType.SingleChoice or QuestionType.MultipleChoice or QuestionType.TrueFalse;
+            return new ResultItem(i + 1, type.ToString(), q.Stem, q.Marks, r?.Awarded ?? 0, yours, r?.MarkerNote, isChoice ? null : AnnotatedLines(r));
         }).ToList();
         return new CandidateResult(exam.Code, exam.Title, a.Score ?? 0, qs.Sum(q => q.Marks), a.SubmittedMs, a.ReceiptCode, items);
     });
 
     /// Adds imported questions to the bank and, optionally, to the end of a test.
-    public async Task<int> ImportQuestionsAsync(IReadOnlyList<Question> questions, Guid? examId)
+    public async Task<int> ImportQuestionsAsync(IReadOnlyList<Question> questions, Guid? examId) =>
+        (await ImportQuestionSetAsync(questions, examId)).Added;
+
+    public sealed record ImportedQuestions(int Added, IReadOnlyList<Guid> QuestionIds);
+
+    public Task<ImportedQuestions> ImportQuestionSetAsync(IReadOnlyList<Question> questions, Guid? examId) => Write(async db =>
     {
-        if (examId is { } target && await Read(db => db.Attempts.AnyAsync(x => x.ExamId == target)))
+        if (examId is { } target && await db.Attempts.AnyAsync(x => x.ExamId == target))
             throw new InvalidOperationException("This test has already been started by candidates, so its questions can no longer change. Import into the bank only.");
-        foreach (var q in questions) await SaveAsync(q);
+        static string NormalizeText(string value) => string.Join(' ', value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)).ToUpperInvariant();
+        static string Signature(Question q) => System.Text.Json.JsonSerializer.Serialize(new
+        {
+            Stem = NormalizeText(q.Stem), Subject = NormalizeText(q.Subject), q.Type, q.Marks, q.Tolerance,
+            Options = q.Options.Select(o => new { Text = NormalizeText(o.Text), o.IsCorrect }).OrderBy(o => o.Text).ToArray(),
+            Accepted = (q.AcceptedAnswers ?? []).Select(NormalizeText).OrderBy(x => x).ToArray()
+        });
+        var rows = await db.Questions.Where(q => !q.Archived).ToListAsync();
+        var bank = rows.GroupBy(q => Signature(ToQuestion(q))).ToDictionary(g => g.Key, g => g.First());
+        var selected = new List<QuestionRow>();
+        var added = 0;
+        foreach (var question in questions)
+        {
+            var signature = Signature(question);
+            if (!bank.TryGetValue(signature, out var row))
+            {
+                row = new QuestionRow
+                {
+                    Id = question.Id, Stem = question.Stem, Type = (int)question.Type, Marks = question.Marks,
+                    Subject = question.Subject, Topic = question.Topic, Difficulty = question.Difficulty,
+                    OptionsJson = System.Text.Json.JsonSerializer.Serialize(question.Options, Json), Explanation = question.Explanation,
+                    AcceptedAnswersJson = System.Text.Json.JsonSerializer.Serialize(question.AcceptedAnswers ?? [], Json),
+                    Tolerance = (double?)question.Tolerance, CreatedMs = NowMs
+                };
+                db.Questions.Add(row);
+                bank[signature] = row;
+                added++;
+            }
+            if (!selected.Any(q => q.Id == row.Id)) selected.Add(row);
+        }
         if (examId is { } id)
         {
-            var current = await GetExamQuestionIdsAsync(id);
-            await SetExamQuestionsAsync(id, current.Concat(questions.Select(q => q.Id)).ToList());
+            var exam = await db.Exams.FindAsync(id) ?? throw new InvalidOperationException("The selected exam is missing.");
+            var current = await db.ExamQuestions.Where(q => q.ExamId == id).ToListAsync();
+            var order = current.Select(q => q.Order).DefaultIfEmpty().Max();
+            foreach (var row in selected.Where(r => current.All(q => q.QuestionId != r.Id)))
+            {
+                db.ExamQuestions.Add(new ExamQuestionRow { ExamId = id, QuestionId = row.Id, Order = ++order });
+                exam.TotalMarks += row.Marks;
+            }
         }
-        return questions.Count;
-    }
+        return new ImportedQuestions(added, selected.Select(q => q.Id).ToArray());
+    });
 }

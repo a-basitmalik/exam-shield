@@ -28,8 +28,16 @@ internal sealed class BackendTestSuite
     {
         await Run("seed creates the roster, bank and two tests", Seed);
         await Run("login checks the hashed PIN", Login);
+        await Run("demo mode shows submitted, auto-submitted, working, offline and absent candidates", DemoShowcase);
         await Run("tests list shows open and upcoming states", TestList);
         await Run("an upcoming test cannot be started; the code is checked", StartRules);
+        await Run("staff approval binds a valid start request to the candidate's session", StartApproval);
+        await Run("private test codes stay private and a decline needs an explicit retry", PrivateCodeAndDecline);
+        await Run("bulk student upload creates logins, enrols subjects and rejects duplicates", BulkStudents);
+        await Run("staff upload, examiner-invigilators, exam assignment and the enrolled-student list work", StaffAndAssignment);
+        await Run("students see exams of every subject they are enrolled in", SubjectEnrolment);
+        await Run("a filled-in fillable PDF imports MCQ, short and long questions from its form boxes", FillablePdf);
+        await Run("card and microphone checks are recorded per login session", IdentityCheck);
         await Run("questions reach the client without answer keys", NoKeys);
         await Run("autosave keeps the newest version of each answer", Versioning);
         await Run("submit marks objective answers and leaves essays for marking", Marking);
@@ -45,7 +53,16 @@ internal sealed class BackendTestSuite
         await Run("logging out locks the test until an invigilator approves", LogoutLock);
         await Run("a second browser session locks the test", SecondSession);
         await Run("the originality index finds text shared with another candidate", Originality);
-        await Run("released results show marks, answers and keys to the candidate", CandidateResult);
+        await Run("released results show marks and feedback while keeping answer keys private", CandidateResult);
+        await Run("results support objective adjustments, reject invalid grades and freeze at release", AdjustedResults);
+        await Run("submit retries preserve the receipt and close now includes extra time", ClosedAndRetried);
+        await Run("account edits and password resets preserve the candidate and revoke the old password", AccountUpdates);
+        await Run("edits to published bank questions preserve the exam copy", BankRevisions);
+        await Run("materializes an immutable PDF with student name, roll and answers", SubmissionArchive);
+        await Run("retains late offline work without overwriting the official submission", OfflineRecovery);
+        await Run("links four real heartbeat clients to seats and enforces capacity", WorkstationSeating);
+        await Run("deduplicates a question set when the same document is imported twice", RepeatImport);
+        await Run("creates an Excel workbook with typed credential fields", AccountWorkbook);
         Console.WriteLine();
         Console.WriteLine($"Backend tests: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -73,7 +90,7 @@ internal sealed class BackendTestSuite
     private static async Task<(Guid Cand, Guid Attempt, ExamRepository.AttemptView View)> Started(ExamRepository repo, string number = "024")
     {
         var cand = await LoginId(repo, number);
-        var (attempt, error) = await repo.StartAsync(cand, Ds, null);
+        var (attempt, error) = await repo.StartAsync(cand, Ds, "DS-MID-26");
         Assert(attempt is not null, error ?? "no attempt");
         return (cand, attempt!.Value, (await repo.GetAttemptAsync(cand, attempt.Value))!);
     }
@@ -111,10 +128,10 @@ internal sealed class BackendTestSuite
     {
         var (repo, time) = await Fresh();
         var cand = await LoginId(repo, "024");
-        Assert((await repo.StartAsync(cand, Alg, "ALG4")).AttemptId is null, "not open yet");
+        Assert((await repo.StartAsync(cand, Alg, "ALG-QZ-04")).AttemptId is null, "not open yet");
         time.Advance(TimeSpan.FromMinutes(21));
         Assert((await repo.StartAsync(cand, Alg, "WRONG")).AttemptId is null, "wrong code refused");
-        Assert((await repo.StartAsync(cand, Alg, "alg4")).AttemptId is not null, "code is case-insensitive");
+        Assert((await repo.StartAsync(cand, Alg, "alg-qz-04")).AttemptId is not null, "code is case-insensitive");
     }
 
     private async Task NoKeys()
@@ -123,6 +140,144 @@ internal sealed class BackendTestSuite
         var (_, _, view) = await Started(repo);
         var json = System.Text.Json.JsonSerializer.Serialize(view, ExamRepository.Json);
         Assert(!json.Contains("isCorrect", StringComparison.OrdinalIgnoreCase) && !json.Contains("accepted", StringComparison.OrdinalIgnoreCase), "no keys in the payload");
+    }
+
+    private async Task StartApproval()
+    {
+        var (repo, _) = await Fresh();
+        var cand = await LoginId(repo, "024");
+        Assert((await repo.StartAsync(cand, Ds, "WRONG", "first", true)).Error != ExamRepository.PendingStart, "wrong code creates no request");
+        Assert(!await repo.ApproveStartAsync(Ds, cand, "Staff"), "there is nothing to approve");
+        Assert((await repo.StartAsync(cand, Ds, "DS-MID-26", "first", true)).Error == ExamRepository.PendingStart, "valid code waits");
+        Assert((await repo.GetMonitorAsync(Ds)).Single(r => r.CandidateId == cand).State == "Awaiting start", "staff can see request");
+        Assert(await repo.ApproveStartAsync(Ds, cand, "Staff"), "staff approved first session");
+        Assert((await repo.StartAsync(cand, Ds, "DS-MID-26", "second", true)).AttemptId is null, "approval cannot be used by a new session");
+        Assert(await repo.ApproveStartAsync(Ds, cand, "Staff"), "staff approved second session");
+        Assert((await repo.StartAsync(cand, Ds, "DS-MID-26", "second", true)).AttemptId is not null, "approved session starts");
+    }
+
+    private async Task BulkStudents()
+    {
+        var (repo, _) = await Fresh();
+        await repo.CreateSubjectsAsync(["Physics", "Maths"], "test");
+        var rows = new List<ExamRepository.BulkStudent> { new("BK-001", "Bulk One", null, "Physics; Maths"), new("BK-002", "Bulk Two", "two@example.com", "Physics"), new("BK-001", "Duplicate", null, "Physics"), new("", "No roll", null, "") };
+        var result = await repo.BulkCreateStudentsAsync(rows.Take(3).ToList());
+        Assert(result.Count == 3 && result[0].Error is null && result[1].Error is null && result[2].Error is not null, "two created, duplicate roll rejected");
+        Assert(result[0].Password is { Length: >= 16 } && result[0].Password != result[1].Password, "each student gets a distinct generated password");
+        Assert((await repo.LoginAsync("BK-001", result[0].Password!)) is not null, "the bulk-created student can sign in with the generated password");
+        var physics = await repo.GetEnrolledAsync("physics");
+        Assert(physics.Count(c => c.Number.StartsWith("BK-")) == 2 && (await repo.GetEnrolledAsync("Maths")).Count(c => c.Number.StartsWith("BK-")) == 1, "enrolment by subject is case-insensitive");
+        Assert(CredentialWorkbook.CreateMany(result.Where(r => r.Error is null).Select(r => (new ExamShield.Contracts.User(Guid.Empty, r.Name, r.Login, ExamShield.Contracts.Role.Student, CandidateNumber: r.Number), r.Password!, r.Subjects)).ToList(), "https://x").Length > 500, "login workbook is produced");
+    }
+
+    private async Task StaffAndAssignment()
+    {
+        var (repo, _) = await Fresh();
+        await repo.CreateSubjectsAsync(["Physics", "Maths"], "test");
+        var staff = await repo.BulkCreateStaffAsync([new("Ex One", "ex.one@t.test", "Maths", true), new("Ex Two", "ex.two@t.test", "Physics", false), new("Ex One", "ex.one@t.test", "", false)], ExamShield.Contracts.Role.Examiner);
+        Assert(staff.Count(r => r.Error is null) == 2 && staff[2].Error is not null, "two examiners created, duplicate email rejected");
+        var inv = await repo.BulkCreateStaffAsync([new("Inv One", "inv.one@t.test", "Physics", false)], ExamShield.Contracts.Role.Invigilator);
+        Assert(inv[0].Password is { Length: >= 16 }, "invigilator gets a generated password");
+        var clash = await repo.BulkCreateStaffAsync([new("Ex Three", "ex.three@t.test", "Physics", false)], ExamShield.Contracts.Role.Examiner);
+        Assert(clash[0].Error is not null, "a subject that already has an examiner cannot go to a second one");
+        var infos = await repo.GetSubjectInfosAsync();
+        var physics = infos.First(x => x.Name == "Physics");
+        await repo.SetSubjectExaminerAsync(physics.Id, null, "test");
+        Assert((await repo.BulkCreateStaffAsync([new("Ex Three", "ex.three@t.test", "Physics", false)], ExamShield.Contracts.Role.Examiner))[0].Error is null, "after unassigning, another examiner can take it");
+        var list = await repo.GetInvigilatorsAsync();
+        Assert(list.Any(x => x.Email == "ex.one@t.test") && !list.Any(x => x.Email == "ex.two@t.test") && list.Any(x => x.Email == "inv.one@t.test"), "only examiners marked as invigilators appear beside invigilators");
+        var exam = (await repo.GetExamsAsync()).First();
+        var ids = list.Where(x => x.Email is "ex.one@t.test" or "inv.one@t.test").Select(x => x.Id).ToList();
+        await repo.SetExamInvigilatorsAsync(exam.Id, ids.Append(Guid.NewGuid()), "test");
+        Assert((await repo.GetExamInvigilatorIdsAsync(exam.Id)).Count == 2, "several invigilators are assigned and unknown ids ignored");
+        Assert((await repo.GetInvigilatorExamIdsAsync(ids[0])).Contains(exam.Id), "an invigilator can see their exams");
+        await repo.TouchStaffAsync(ids[0]);
+        Assert((await repo.GetInvigilatorsAsync()).First(x => x.Id == ids[0]).Online, "recent activity shows as online");
+        var students = await repo.GetSubjectStudentsAsync(exam.Id);
+        Assert(students.Count > 0 && students.All(x => !x.Online), "students enrolled in the exam are listed and start offline");
+        await repo.TouchCandidateAsync(students[0].Id);
+        Assert((await repo.GetSubjectStudentsAsync(exam.Id)).First(x => x.Id == students[0].Id).Online, "a signed-in student shows as online");
+    }
+
+    private async Task SubjectEnrolment()
+    {
+        var (repo, _) = await Fresh();
+        await repo.InitializeSubjectsAsync();
+        var subjects = await repo.GetAllSubjectsAsync();
+        Assert(subjects.Contains("Computer Science"), "subjects are built from existing data");
+        var cand = await LoginId(repo, "024");
+        await repo.SetSubjectsAsync(cand, "computer science");
+        var cards = await repo.GetTestsAsync(cand);
+        Assert(cards.Any(c => c.Subject == "Computer Science"), "an enrolled student sees every exam of the subject");
+        var other = await LoginId(repo, "001");
+        await repo.SetSubjectsAsync(other, "");
+        Assert(!(await repo.GetTestsAsync(other)).Any(c => c.State is "Not started" or "Available"), "a student with no subject and no attempt sees no open exams");
+        // exemptions and hand-added students survive later enrolment syncs
+        var exam = (await repo.GetExamsAsync()).First(e => e.Subject == "Computer Science");
+        var stranger = await LoginId(repo, "002");
+        await repo.SetSubjectsAsync(stranger, "");
+        await repo.AssignCandidatesAsync(exam.Id, [stranger]);
+        await repo.SyncEnrolmentAsync();
+        Assert((await repo.GetTestsAsync(stranger)).Any(c => c.ExamId == exam.Id), "a student added by hand keeps the exam after a sync");
+        var threw = false;
+        try { await repo.SetSubjectsAsync(cand, "No Such Subject"); } catch (ArgumentException) { threw = true; }
+        Assert(threw, "unknown subjects are rejected");
+    }
+
+    private async Task FillablePdf()
+    {
+        var path = Path.Combine(Path.GetDirectoryName(Template(".pdf"))!, "..", "..", "..", "..", "tests", "ExamShield.Backend.Tests", "filled-sample.pdf");
+        await using var file = File.OpenRead(Path.GetFullPath(path));
+        var r = await QuestionImporter.ReadAsync(file, "filled-sample.pdf", "Law");
+        Assert(r.FileErrors.Count == 0, string.Join(" ", r.FileErrors));
+        Assert(r.Items.Count == 6 && r.Valid == 6, $"6 valid questions, got {r.Valid} of {r.Items.Count}: " + string.Join(" | ", r.Items.SelectMany(i => i.Errors)));
+        var q = r.Items.Select(i => i.Question!).ToList();
+        Assert(q[0].Options.Single(o => o.IsCorrect).Text == "4" && q[1].Type == QuestionType.MultipleChoice && q[5].Type == QuestionType.Essay, "types and answer keys come from the boxes");
+        await using var blank = File.OpenRead(Template(".pdf").Replace("examshield-question-template", "examshield-fillable-template"));
+        var empty = await QuestionImporter.ReadAsync(blank, "blank.pdf", "Law");
+        Assert(empty.Valid == 0 && empty.FileErrors.Any(e => e.Contains("empty")), "an unfilled form is refused instead of importing its samples");
+    }
+
+    private async Task IdentityCheck()
+    {
+        var (repo, _) = await Fresh();
+        var cand = await LoginId(repo, "024");
+        var marker = new byte[12_000];
+        marker[0] = 0xff; marker[1] = 0xd8; marker[2] = 0xff;
+        byte[] sof = [0xff, 0xc0, 0x00, 0x11, 0x08, 0x01, 0xe0, 0x02, 0x80, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01];   // 640x480 frame header
+        sof.CopyTo(marker, 2);
+        Assert(!(await repo.CompleteIdentityCheckAsync(cand, "first", new byte[12_000], 0.1, 700)).Ok, "bytes that are not a JPEG are rejected");
+        var tiny = marker.AsSpan(0, 3000).ToArray();
+        Assert(!(await repo.CompleteIdentityCheckAsync(cand, "first", tiny, 0.1, 700)).Ok, "a too-small file is rejected");
+        var blank = new byte[10_001]; sof.CopyTo(blank, 2); blank[0] = 0xff; blank[1] = 0xd8;
+        sof[5] = 0x07; sof[6] = 0x80; sof[7] = 0x04; sof[8] = 0x38; sof.CopyTo(blank, 2);   // 1920x1080 but only 10 KB of data: blank frame
+        Assert(!(await repo.CompleteIdentityCheckAsync(cand, "first", blank, 0.1, 700)).Ok, "a blank or covered frame is rejected");
+        sof[5] = 0x01; sof[6] = 0xe0; sof[7] = 0x02; sof[8] = 0x80;
+        Assert(!(await repo.CompleteIdentityCheckAsync(cand, "first", marker, 0, 0)).Ok, "silence rejected");
+        Assert(!(await repo.CompleteIdentityCheckAsync(cand, "first", marker, 0.1, 100)).Ok, "a brief loud sound is not enough");
+        Assert(!(await repo.CompleteIdentityCheckAsync(cand, "first", marker, 0.0005, 1000)).Ok, "input below the quiet threshold is rejected");
+        Assert((await repo.CompleteIdentityCheckAsync(cand, "first", marker, 0.002, 650)).Ok, "quiet input below the previous threshold is accepted");
+        Assert((await repo.CompleteIdentityCheckAsync(cand, "normal", marker, 0.12, 700)).Ok, "normal input is accepted");
+        Assert(await repo.IdentityVerifiedAsync(cand, "first") && !await repo.IdentityVerifiedAsync(cand, "second"), "check only applies to one session");
+    }
+
+    private async Task PrivateCodeAndDecline()
+    {
+        var (repo, _) = await Fresh();
+        var candidate = await LoginId(repo, "024");
+        const string privateCode = "QA-PRIVATE-62";
+        await repo.SetRulesAsync(Ds, true, true, true, true, privateCode);
+        var listed = (await repo.GetTestsAsync(candidate)).Single(card => card.ExamId == Ds);
+        Assert(listed.Code == "DS-MID-26", "the public reference remains visible");
+        var incorrect = await repo.StartAsync(candidate, Ds, listed.Code, "first", true);
+        Assert(incorrect.AttemptId is null && !incorrect.Error!.Contains(privateCode), "the public reference is not accepted or echoed as the access code");
+        Assert((await repo.StartAsync(candidate, Ds, privateCode, "first", true)).Error == ExamRepository.PendingStart, "the private code creates a pending request");
+        Assert(await repo.RejectStartAsync(Ds, candidate, "Please adjust your camera.", "Invigilator"), "pending request can be declined");
+        Assert((await repo.StartAsync(candidate, Ds, privateCode, "first", true)).Error == ExamRepository.RejectedStartPrefix + "Please adjust your camera.", "polling returns the reason without clearing the decision");
+        Assert(!await repo.ApproveStartAsync(Ds, candidate, "Invigilator"), "a declined request cannot be approved until retried");
+        Assert((await repo.StartAsync(candidate, Ds, privateCode, "first", true, requestAgain: true)).Error == ExamRepository.PendingStart, "explicit retry creates another pending request");
+        Assert(await repo.ApproveStartAsync(Ds, candidate, "Invigilator"), "retried request can be approved");
+        Assert((await repo.StartAsync(candidate, Ds, privateCode, "first", true)).AttemptId is not null, "approved candidate can start");
     }
 
     private async Task Versioning()
@@ -167,7 +322,11 @@ internal sealed class BackendTestSuite
         Assert(!(await repo.SaveResponsesAsync(cand, attempt, [Choose(v.Questions[0], "Queue")])).Ok, "refused after submit");
         var (again, error) = await repo.StartAsync(cand, Ds, null);
         Assert(again is null && error!.Contains("already submitted"), "a submitted test cannot be opened again by the candidate");
-        await repo.ReopenAsync(attempt, "Invigilator");
+        var receipt = await repo.GetReceiptAsync(cand, attempt);
+        Assert(receipt?.Questions.Count == 12 && !receipt.Questions[0].Answered, "receipt shows statuses for all questions");
+        Assert(!await repo.ReopenAsync(attempt, "Invigilator"), "no reopen without a request");
+        Assert(await repo.RequestReopenAsync(cand, Ds), "candidate requested a reopen");
+        Assert(await repo.ReopenAsync(attempt, "Invigilator"), "staff approved reopen");
         Assert((await repo.StartAsync(cand, Ds, null)).AttemptId == attempt, "an invigilator can reopen it");
         Assert((await repo.SaveResponsesAsync(cand, attempt, [Choose(v.Questions[0], "Queue")])).Ok, "saves allowed again after reopening");
     }
@@ -273,7 +432,7 @@ internal sealed class BackendTestSuite
     {
         var (repo, _) = await Fresh();
         var cand = await LoginId(repo, "024");
-        var (attempt, _) = await repo.StartAsync(cand, Ds, null, "session-1");
+        var (attempt, _) = await repo.StartAsync(cand, Ds, "DS-MID-26", "session-1");
         Assert(await repo.CheckSessionAsync(cand, attempt!.Value, "session-1") is null, "same session works");
         await repo.LockOnLogoutAsync(cand, "session-1");
         var (again, error) = await repo.StartAsync(cand, Ds, null, "session-2");
@@ -289,7 +448,7 @@ internal sealed class BackendTestSuite
     {
         var (repo, _) = await Fresh();
         var cand = await LoginId(repo, "024");
-        var (attempt, _) = await repo.StartAsync(cand, Ds, null, "laptop");
+        var (attempt, _) = await repo.StartAsync(cand, Ds, "DS-MID-26", "laptop");
         Assert(await repo.CheckSessionAsync(cand, attempt!.Value, "phone") is not null, "other session refused");
         Assert(await repo.CheckSessionAsync(cand, attempt.Value, "laptop") is not null, "and the test stays locked until approved");
     }
@@ -311,12 +470,200 @@ internal sealed class BackendTestSuite
         await repo.SaveResponsesAsync(cand, attempt, AllCorrect(v));
         await repo.SubmitAsync(attempt, false, cand);
         Assert(await repo.GetCandidateResultAsync(cand, attempt) is null, "hidden before release");
-        await repo.SetMarkAsync(attempt, v.Questions[10].Id, 3, "Good example");
+        await repo.SetMarkAsync(attempt, v.Questions[10].Id, 3, "Good example", [new ExamRepository.Annotation(0, "wrong", "Check this"), new ExamRepository.Annotation(999, "correct", "")]);
         await repo.SetMarkAsync(attempt, v.Questions[11].Id, 7, null);
         await repo.ReleaseResultsAsync(Ds);
         var res = (await repo.GetCandidateResultAsync(cand, attempt))!;
         Assert(res.Score == 31 && res.Items.Count == 12, $"score 31, got {res.Score}");
-        Assert(res.Items[0].YourAnswer == "Queue" && res.Items[0].CorrectAnswer == "Queue", "answer and key shown");
+        Assert(res.Items[0].YourAnswer == "Queue", "the candidate's own answer is shown");
+        Assert(res.Items[10].Lines is { Count: > 0 } ls && ls[0].Kind == "wrong" && ls[0].Comment == "Check this", "line comments reach the student, out-of-range lines are dropped");
+        var serialized = System.Text.Json.JsonSerializer.Serialize(res, ExamRepository.Json);
+        Assert(!serialized.Contains("correctAnswer") && !serialized.Contains("explanation"), "no answer key or model explanation is released");
         Assert(res.Items[10].Comment == "Good example", "marker comment shown");
+    }
+
+    private async Task AdjustedResults()
+    {
+        var (repo, _) = await Fresh();
+        var (candidate, attempt, view) = await Started(repo);
+        var first = view.Questions[0];
+        var foreign = view.Questions.First(q => q.Id != first.Id && q.Options.Count > 0).Options[0].Id;
+        Assert(!(await repo.SaveResponsesAsync(candidate, attempt, [new(first.Id, [foreign], null, false, 1)])).Ok, "foreign option is rejected");
+        await repo.SaveResponsesAsync(candidate, attempt, [Choose(first, "Queue")]);
+        await repo.SubmitAsync(attempt, false, candidate);
+        try { await repo.SetMarkAsync(attempt, first.Id, first.Marks + 1, null); throw new InvalidOperationException("out-of-range grade accepted"); }
+        catch (ArgumentException) { }
+        await repo.SetMarkAsync(attempt, first.Id, 0.75, "Partial credit");
+        Assert(await repo.ReleaseResultsAsync(Ds) == 1 && await repo.ReleaseResultsAsync(Ds) == 0, "release is idempotent");
+        var result = (await repo.GetCandidateResultAsync(candidate, attempt))!;
+        Assert(result.Score == 0.75 && result.Items[0].Awarded == 0.75 && result.Items[0].Comment == "Partial credit", "student sees adjusted mark and comment");
+        try { await repo.SetMarkAsync(attempt, first.Id, 1, null); throw new InvalidOperationException("published grade edited"); }
+        catch (ArgumentException) { }
+        Assert(await repo.GetCandidateResultAsync(await LoginId(repo, "025"), attempt) is null, "another student cannot open this result");
+    }
+
+    private async Task ClosedAndRetried()
+    {
+        var (repo, time) = await Fresh();
+        await repo.SendMessageAsync(Ds, null, "Earlier sitting", "Invigilator");
+        time.Advance(TimeSpan.FromSeconds(1));
+        var (candidate, attempt, view) = await Started(repo);
+        Assert((await repo.HeartbeatAsync(candidate, attempt, [], 0))!.Messages.Count == 0, "old message is not delivered to a late starter");
+        await repo.SetExtraTimeAsync(Ds, candidate, 20, "Invigilator");
+        try { await repo.SetExtraTimeAsync(Ds, candidate, -1, "Invigilator"); throw new InvalidOperationException("negative extra time accepted"); }
+        catch (ArgumentException) { }
+        await repo.SaveResponsesAsync(candidate, attempt, [Choose(view.Questions[0], "Queue")]);
+        await repo.CloseNowAsync(Ds);
+        Assert(await repo.AutoSubmitDueAsync() == 1 && (await repo.GetExamRowAsync(Ds))!.Status == (int)ExamStatus.Completed, "close submits the extra-time attempt and ends the exam");
+        var retry = await repo.SubmitAsync(attempt, false, candidate);
+        Assert(retry.Ok && retry.ReceiptCode is not null && retry.Answered == 1 && retry.Total == view.Questions.Count, "retry returns the original counts and receipt");
+    }
+
+    private async Task AccountUpdates()
+    {
+        var (repo, _) = await Fresh();
+        var original = (await repo.LoginAsync("024", Seeder.DemoPin))!;
+        await repo.UpdateAccountAsync(original.Id, "Practice Student", "updated@examshield.demo", "QA-24");
+        try { await repo.ResetAccountPasswordAsync(original.Id, "temporary-test-password", "incorrect"); throw new InvalidOperationException("old password not checked"); }
+        catch (ArgumentException) { }
+        await repo.ResetAccountPasswordAsync(original.Id, "temporary-test-password", Seeder.DemoPin);
+        Assert(await repo.LoginAsync("QA-24", Seeder.DemoPin) is null, "previous password rejected");
+        var after = (await repo.LoginAsync("updated@examshield.demo", "temporary-test-password"))!;
+        Assert(after.Id == original.Id && after.Name == "Practice Student" && after.SecurityStamp != original.SecurityStamp, "edited credentials keep the account and revoke prior sessions");
+    }
+
+    private async Task BankRevisions()
+    {
+        var (repo, _) = await Fresh();
+        var questionId = (await repo.GetExamQuestionIdsAsync(Ds))[0];
+        var original = (await repo.GetBankQuestionAsync(questionId))!;
+        var replacement = await repo.SaveAsync(original with { Stem = "Revised question for the next exam." });
+        Assert(replacement.Id != original.Id && await repo.GetBankQuestionAsync(original.Id) is null, "published question creates a new library version");
+        var (_, _, view) = await Started(repo);
+        Assert(view.Questions[0].Stem == original.Stem, "published exam retained the existing prompt");
+        await repo.ArchiveBankQuestionAsync(replacement.Id);
+        Assert(await repo.GetBankQuestionAsync(replacement.Id) is null, "archived question removed from the library");
+    }
+
+    private static async Task DemoShowcase()
+    {
+        var (repo, time) = await Fresh();
+        var factory = new DbFactory(Path.Combine(Path.GetTempPath(), $"examshield-demo-{Guid.NewGuid():N}.db"));
+        await Seeder.SeedAsync(factory, time);
+        await DemoMode.ApplyAsync(factory, time);
+        var demo = new ExamRepository(factory, time);
+        var rows = await demo.GetMonitorAsync(Ds);
+        string State(string n) => rows.Single(r => r.Number == n).State;
+        Assert(State("010") == "Submitted" && State("013") == "Auto-submitted", "submitted states");
+        Assert(State("014") == "Working" && State("016") == "Offline", "working and offline");
+        Assert(State("020") == "Not started", "untouched candidate is not started");
+        Assert((await demo.LoginAsync("admin@examshield.demo", "x")) is null, "candidate login rejects staff email");
+        Assert((await demo.LoginStaffAsync("admin@examshield.demo", "demo123")) is not null, "demo admin can sign in");
+        Assert((await demo.StartAsync(await LoginId(demo, "001"), Ds, "ds-mid-26")).AttemptId is not null, "exam code starts the open test");
+    }
+
+    private async Task SubmissionArchive()
+    {
+        var (repo, _) = await Fresh();
+        var (candidate, attempt, view) = await Started(repo);
+        var item = view.Questions.Last();
+        await repo.SaveResponsesAsync(candidate, attempt, [Write(item, "<p>A worked explanation of √2.</p>")]);
+        var result = await repo.SubmitAsync(attempt, false, candidate);
+        var link = (await repo.GetArchiveLinksAsync(Ds)).Single();
+        Assert(!link.Ready, "archive snapshot is durable before PDF job completes");
+        var pending = (await repo.GetPendingPdfsAsync()).Single();
+        var source = System.Text.Json.JsonSerializer.Deserialize<ExamRepository.ArchivedSubmission>(pending.SnapshotJson, ExamRepository.Json)!;
+        Assert(source.Receipt == result.ReceiptCode && source.RollNumber == "024", "receipt and leading zero roll number preserved");
+        var pdf = new SubmissionPdf(new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build()).Render(source);
+        await repo.StorePdfAsync(link.Id, pdf);
+        using var document = UglyToad.PdfPig.PdfDocument.Open(pdf);
+        Assert(document.NumberOfPages > 0, "valid PDFs open");
+        var text = string.Join(" ", document.GetPages().Select(p => p.Text));
+        Assert(text.Contains(source.Candidate) && text.Contains("024") && text.Contains("worked explanation"), "identity and answers in PDF");
+        Assert((await repo.GetArchiveLinksAsync(Ds)).Single().Ready, "all staff see the finished archive");
+        if (Environment.GetEnvironmentVariable("EXAMSHIELD_TEST_PDF") is string output)
+            await File.WriteAllBytesAsync(output, pdf);
+        Assert(await repo.RequestReopenAsync(candidate, Ds) && await repo.ReopenAsync(attempt, "Staff"), "candidate returns to reopened test");
+        await repo.SaveResponsesAsync(candidate, attempt, [Write(item, "Replacement", 99)]);
+        await repo.SubmitAsync(attempt, false, candidate);
+        Assert((await repo.GetArchiveLinksAsync(Ds)).Count == 2 &&
+            (await repo.ReadArchiveAsync(link.Id))!.Pdf!.SequenceEqual(pdf), "earlier submitted revision is immutable");
+    }
+
+    private async Task OfflineRecovery()
+    {
+        var (repo, time) = await Fresh();
+        var candidate = await LoginId(repo, "024");
+        var original = await repo.GetExamRowAsync(Ds);
+        var (attempt, error) = await repo.StartAsync(candidate, Ds, original?.AccessCode, "same-device");
+        Assert(attempt.HasValue, error ?? "attempt missing");
+        var id = attempt!.Value;
+        var view = (await repo.GetAttemptAsync(candidate, id))!;
+        var question = view.Questions.Last();
+        var response = Write(question, "Saved locally during the outage", 100);
+        time.Advance(TimeSpan.FromMinutes(92));
+        await repo.AutoSubmitDueAsync();
+        Assert(!(await repo.SaveResponsesAsync(candidate, id, [response])).Ok, "a closed official record rejects ordinary writes");
+        Assert(!await repo.SaveRecoveryAsync(candidate, id, "other-session", [response]), "another session cannot overwrite recovery");
+        Assert(await repo.SaveRecoveryAsync(candidate, id, "same-device", [response]), "offline copy delivered");
+        Assert(await repo.SaveRecoveryAsync(candidate, id, "same-device", [response]), "delivery can be retried");
+        var links = await repo.GetRecoveryLinksAsync(Ds);
+        Assert(links[id].Count == 1, "duplicate delivery stored once");
+        Assert((await repo.GetReceiptAsync(candidate, id))!.Questions.All(q => !q.Answered), "original submission unchanged");
+    }
+
+    private async Task WorkstationSeating()
+    {
+        var (repo, time) = await Fresh();
+        var hall = await repo.CreateHallAsync("Controlled Lab", "Test Block", 4);
+        var seats = await repo.GetSeatPlansAsync(hall, null);
+        var tokens = Enumerable.Range(1, 4).Select(i => new string((char)('a' + i), 64)).ToArray();
+        for (var i = 0; i < seats.Count; i++)
+        {
+            Assert(await repo.RegisterWorkstationAsync(tokens[i], $"Station {i + 1}", "macOS", "1.2") is not null, "a new computer registers itself as pending");
+            var code = await repo.IssueDeviceEnrollmentAsync("Admin");
+            var device = await repo.RegisterWorkstationAsync(tokens[i], $"Station {i + 1}", "macOS", "1.2", code);
+            Assert(device.HasValue && await repo.LinkWorkstationAsync(seats[i].Id, device, "Admin"), "registration and approval recorded");
+            Assert(await repo.RegisterWorkstationAsync("not-a-token", "Bad", "macOS", "1.2", code) is null, "a malformed device token is rejected");
+        }
+        await repo.CreateSubjectsAsync(["Testing"], "test");
+        await repo.SetSubjectExaminerAsync((await repo.GetSubjectInfosAsync()).First(x => x.Name == "Testing").Id, DemoIds.Examiner, "test");
+        var people = (await repo.GetCandidatesAsync()).Take(5).Select(c => c.Id).ToArray();
+        var q = (await repo.GetExamQuestionIdsAsync(Ds)).Take(2).ToArray();
+        var exam = new Exam(Guid.NewGuid(), "SEAT-CHECK", "Seating check", "Testing", ExamStatus.Scheduled,
+            time.Now.AddMinutes(5), TimeSpan.FromMinutes(20), 2, DemoIds.Examiner, hall, "Practice");
+        try
+        {
+            await repo.PublishExamAsync(exam, q, people, true, true, true, true, true, "SEAT-CHECK");
+            throw new Exception("overbooking allowed");
+        }
+        catch (ArgumentException) { }
+        await repo.PublishExamAsync(exam, q, people[..4], true, true, true, true, true, "SEAT-CHECK");
+        Assert((await repo.GetSeatPlansAsync(hall, exam.Id)).All(s => s.Candidate != null && s.Connection == "Connected"), "all four roll numbers allocated to connected seats");
+        time.Advance(TimeSpan.FromMinutes(5));
+        Assert((await repo.GetWorkstationsAsync()).All(d => !d.Online), "stale device connections show offline");
+        await repo.RegisterWorkstationAsync(tokens[0], "Station 1", "macOS", "1.2");
+        Assert((await repo.StartAsync(people[0], exam.Id, "SEAT-CHECK", "session", deviceToken: tokens[1])).AttemptId is null, "candidate cannot start on a different seat");
+        Assert((await repo.StartAsync(people[0], exam.Id, "SEAT-CHECK", "session", deviceToken: tokens[0])).AttemptId is not null, "assigned connected device starts");
+    }
+
+    private async Task RepeatImport()
+    {
+        var (repo, _) = await Fresh();
+        var question = new Question(Guid.NewGuid(), "What is 5 plus 2?", QuestionType.Numeric, 2, "Practice", "Arithmetic", "Foundation", [], AcceptedAnswers: ["7"]);
+        var a = await repo.ImportQuestionSetAsync([question], null);
+        var b = await repo.ImportQuestionSetAsync([question with { Id = Guid.NewGuid() }], null);
+        Assert(a.Added == 1 && b.Added == 0 && a.QuestionIds.SequenceEqual(b.QuestionIds), "duplicate reused");
+    }
+
+    private Task AccountWorkbook()
+    {
+        var file = CredentialWorkbook.Create(new User(Guid.NewGuid(), "=Demo Name", "demo@example.test", Role.Student, CandidateNumber: "0012"),
+            "generated-example", "https://example.test");
+        using var archive = new System.IO.Compression.ZipArchive(new MemoryStream(file));
+        using var reader = new StreamReader(archive.GetEntry("xl/worksheets/sheet1.xml")!.Open());
+        var worksheet = reader.ReadToEnd();
+        Assert(worksheet.Contains("0012") && worksheet.Contains("inlineStr") && !worksheet.Contains("<f>"), "numbers and labels are literal text");
+        return Task.CompletedTask;
     }
 }

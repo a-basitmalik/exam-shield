@@ -5,11 +5,30 @@ using ExamShield.Web.Backend;
 using ExamShield.Web.Components;
 using Microsoft.EntityFrameworkCore;
 using ExamShield.WindowsPolicies;
+using Microsoft.AspNetCore.Components.Authorization;
+using Microsoft.AspNetCore.RateLimiting;
+using System.Threading.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Logging.AddFilter("Microsoft.EntityFrameworkCore", LogLevel.Warning);
 
 builder.Services.AddRazorComponents().AddInteractiveServerComponents();
+builder.Services.AddCascadingAuthenticationState();
+builder.Services.AddRateLimiter(o =>
+{
+    o.RejectionStatusCode = 429;
+    // A whole exam hall can share one network address, so students get a generous allowance.
+    // Guessing is stopped per account by LoginThrottle, not by this address-wide limit.
+    o.AddPolicy("sign-in", context => RateLimitPartition.GetFixedWindowLimiter(
+        context.Connection.RemoteIpAddress?.ToString() ?? "local",
+        _ => new FixedWindowRateLimiterOptions { PermitLimit = 1_200, Window = TimeSpan.FromMinutes(1) }));
+    o.AddPolicy("staff-sign-in", context => RateLimitPartition.GetFixedWindowLimiter(
+        context.Connection.RemoteIpAddress?.ToString() ?? "local",
+        _ => new FixedWindowRateLimiterOptions { PermitLimit = 60, Window = TimeSpan.FromMinutes(1) }));
+    o.AddPolicy("workstation", context => RateLimitPartition.GetFixedWindowLimiter(
+        context.Connection.RemoteIpAddress?.ToString() ?? "local",
+        _ => new FixedWindowRateLimiterOptions { PermitLimit = 1_600, Window = TimeSpan.FromMinutes(1) }));
+});
 builder.Services.AddScoped<IClock, SystemClock>();   // real time: exams, attempts and the header clock all run on it
 
 // ---- Examination backend: SQLite store, candidate API, auto-submit at the deadline ----
@@ -19,15 +38,20 @@ var dbPath = builder.Configuration["ExamShield:Database"] ?? Path.Combine(dataDi
 builder.Services.AddDbContextFactory<ExamDbContext>(o => o.UseSqlite($"Data Source={dbPath}"));
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<ExamRepository>();
+builder.Services.AddSingleton<LoginThrottle>();
+builder.Services.AddSingleton<LiveBroker>();
+builder.Services.AddSingleton<SubmissionPdf>();
+builder.Services.AddHostedService<SubmissionPdfWorker>();
 builder.Services.AddHostedService<AutoSubmitService>();
-builder.Services.AddCandidateAuth();
+builder.Services.AddExamShieldAuthentication();
 // Keep sign-in cookies valid across restarts, and trust the reverse proxy's scheme/IP.
 builder.Services.AddDataProtection().PersistKeysToFileSystem(new DirectoryInfo(Path.Combine(dataDir, "keys"))).SetApplicationName("ExamShield");
 builder.Services.Configure<Microsoft.AspNetCore.Builder.ForwardedHeadersOptions>(o =>
     o.ForwardedHeaders = Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedFor | Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedProto);
 builder.Services.AddScoped<DemoStore>();
+builder.Services.AddScoped<SubjectScope>();
 builder.Services.AddScoped<IAuthenticationService>(provider => provider.GetRequiredService<DemoStore>());
-builder.Services.AddScoped<IUserService>(provider => provider.GetRequiredService<DemoStore>());
+builder.Services.AddScoped<IUserService>(provider => provider.GetRequiredService<ExamRepository>());
 builder.Services.AddScoped<IDeviceService>(provider => provider.GetRequiredService<DemoStore>());
 builder.Services.AddScoped<IHallService>(provider => provider.GetRequiredService<DemoStore>());
 builder.Services.AddScoped<IExamService>(provider => provider.GetRequiredService<ExamRepository>());
@@ -55,7 +79,14 @@ else builder.Services.AddScoped<IPhase2PilotProvider, MockPhase2PilotProvider>()
 var app = builder.Build();
 app.UseForwardedHeaders();
 
-await Seeder.SeedAsync(app.Services.GetRequiredService<IDbContextFactory<ExamDbContext>>(), app.Services.GetRequiredService<TimeProvider>());
+var demoMode = app.Environment.IsDevelopment();
+await Seeder.SeedAsync(app.Services.GetRequiredService<IDbContextFactory<ExamDbContext>>(), app.Services.GetRequiredService<TimeProvider>(), demoMode);
+if (demoMode && DemoMode.Enabled) await DemoMode.ApplyAsync(app.Services.GetRequiredService<IDbContextFactory<ExamDbContext>>(), app.Services.GetRequiredService<TimeProvider>());
+await Seeder.SeedPilotAsync(app.Services.GetRequiredService<IDbContextFactory<ExamDbContext>>(), app.Services.GetRequiredService<TimeProvider>(),
+    builder.Configuration["EXAMSHIELD_PILOT_CANDIDATE_PASSWORD"]);
+await app.Services.GetRequiredService<ExamRepository>().InitializeSubjectsAsync();
+await app.Services.GetRequiredService<ExamRepository>().SyncEnrolmentAsync();
+if (args.Contains("--initialize-only", StringComparer.Ordinal)) return;
 
 if (!app.Environment.IsDevelopment())
 {
@@ -67,8 +98,18 @@ app.UseStaticFiles();
 app.MapStaticAssets();
 app.UseAuthentication();
 app.UseAuthorization();
+app.UseRateLimiter();
 app.UseAntiforgery();
+app.MapGet("/downloads/{name}", (string name) =>
+{
+    if (!System.Text.RegularExpressions.Regex.IsMatch(name, @"^ExamShield-Student-[0-9A-Za-z.\-]+\.(zip|exe)$")) return Results.NotFound();
+    var path = Path.Combine(dataDir, "downloads", name);
+    return File.Exists(path) ? Results.File(path, name.EndsWith(".exe") ? "application/vnd.microsoft.portable-executable" : "application/zip", name, enableRangeProcessing: true) : Results.NotFound();
+});
 app.MapCandidateApi();
+app.MapStaffApi();
+app.MapLiveViewApi();
 app.MapFallbackToFile("/candidate/{*path:nonfile}", "candidate/index.html");
+app.MapFallbackToFile("/download/{*path:nonfile}", "download/index.html");
 app.MapRazorComponents<App>().AddInteractiveServerRenderMode();
 app.Run();

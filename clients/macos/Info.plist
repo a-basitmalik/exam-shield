@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>ExamShield Student</string>
+    <key>CFBundleDisplayName</key><string>ExamShield Student</string>
+    <key>CFBundleIdentifier</key><string>com.examshield.student</string>
+    <key>CFBundleExecutable</key><string>ExamShieldStudent</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.3</string>
+    <key>CFBundleVersion</key><string>3</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSCameraUsageDescription</key><string>ExamShield uses the camera for your live check-in photo before the test.</string>
+    <key>NSMicrophoneUsageDescription</key><string>ExamShield checks whether your microphone picks up sound before the test.</string>
+    <key>ExamShieldURL</key><string>https://examshield.nalexustechnologies.com/candidate/</string>
+    <key>ExamShieldKiosk</key><false/>
+</dict>
+</plist>

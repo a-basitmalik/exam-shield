@@ -1,7 +1,5 @@
 @page "/"
 @page "/login"
-@inject DemoStore Store
-@inject NavigationManager Navigation
 
 <PageTitle>Sign in · ExamShield</PageTitle>
 
@@ -9,73 +7,31 @@
     <div class="ambient-orb orb-one"></div><div class="ambient-orb orb-two"></div><div class="ambient-ribbon"></div>
     <section class="login-branding">
         <ShieldMark Large />
-        <span class="eyebrow">Institution examination platform</span>
-        <h1>Secure exams.<br /><span>Confident futures.</span></h1>
-        <p>A complete Phase 1 frontend demonstration for administrators, examiners and invigilators.</p>
-        <div class="reference-details">
-            <span>Layered glass</span><span>Accessible contrast</span><span>Stateful mock flows</span>
-        </div>
+        <span class="eyebrow">Examination platform</span>
+        <h1>ExamShield</h1>
+        <p>Staff workspaces for exam administration, authoring, and invigilation.</p>
+        <a class="download-cta" href="/download/"><span class="download-cta-icon" aria-hidden="true">⬇</span><span><strong>Download the Student app</strong><small>Windows · macOS (Apple Silicon &amp; Intel)</small></span></a>
     </section>
     <section class="login-panel glass-card">
-        <div class="login-heading">
-            <span class="eyebrow">Welcome back</span>
-            <h2>Sign in to continue</h2>
-            <p>Choose a staff role. All accounts use the password <strong>demo123</strong>.</p>
-        </div>
-        <div class="role-segment" role="radiogroup" aria-label="Demo role">
-            @foreach (var choice in StaffRoles)
-            {
-                <button type="button" role="radio" aria-checked="@(Role == choice)" class="@(Role == choice ? "active" : null)" @onclick="() => SetRole(choice)">@RoleName(choice)</button>
-            }
-        </div>
-        <EditForm Model="Model" OnValidSubmit="SignIn" FormName="demo-login">
-            <DataAnnotationsValidator />
+        <div class="login-heading"><h2>Staff sign-in</h2></div>
+        <form id="staff-sign-in" method="post">
             <div class="field-group">
-                <label for="identity">Email or username</label>
-                <div class="input-shell"><AppIcon Name="user" /><InputText id="identity" @bind-Value="Model.Identity" autocomplete="username" /></div>
+                <label for="identity">Email</label>
+                <div class="input-shell"><AppIcon Name="user" /><input id="identity" name="email" type="email" required autocomplete="username" /></div>
             </div>
             <div class="field-group">
-                <label for="password">Demo password</label>
-                <div class="input-shell"><AppIcon Name="lock" /><InputText id="password" type="password" @bind-Value="Model.Password" autocomplete="current-password" /></div>
+                <label for="password">Password</label>
+                <div class="input-shell"><AppIcon Name="lock" /><input id="password" name="password" type="password" required autocomplete="current-password" /></div>
             </div>
-            @if (!string.IsNullOrWhiteSpace(Error)) { <div class="form-error" role="alert">@Error</div> }
-            <GlassButton Type="submit" Variant="primary" Class="button-wide" Busy="Busy" Disabled="Busy">Sign in <span aria-hidden="true">→</span></GlassButton>
-        </EditForm>
-        <div class="login-divider"><span>Phase 1 demo</span></div>
-        <a class="student-app-note" href="/candidate/">
-            <span class="stat-icon"><AppIcon Name="devices" /></span><span><strong>Candidate? Sit your test</strong><small>Open the candidate exam client in the browser (candidate number + PIN).</small></span>
+            <div class="form-error" role="alert"></div>
+            <button class="glass-button button-primary button-wide" type="submit">Sign in</button>
+        </form>
+        <div class="login-divider"><span>Candidate access</span></div>
+        <a class="student-app-note" href="/download/">
+            <span class="stat-icon"><AppIcon Name="devices" /></span><span><strong>Download the Student app</strong><small>Windows, macOS Apple Silicon and Intel.</small></span>
         </a>
-        <p class="simulation-copy">Tests, answers, submissions and marks are stored on the server. Device lockdown remains a separate Windows pilot.</p>
+        <a class="student-app-note" href="/candidate/">
+            <span class="stat-icon"><AppIcon Name="devices" /></span><span><strong>Open the candidate client</strong><small>Sign in to find and sit your assigned tests.</small></span>
+        </a>
     </section>
 </div>
-
-@code {
-    private static readonly Role[] StaffRoles = [Role.SuperAdmin, Role.Examiner, Role.Invigilator];
-    private LoginModel Model { get; } = new() { Identity = "admin@examshield.demo", Password = "demo123" };
-    private Role Role { get; set; } = Role.SuperAdmin;
-    private string? Error { get; set; }
-    private bool Busy { get; set; }
-
-    private void SetRole(Role role)
-    {
-        Role = role;
-        Model.Identity = role switch { Role.Examiner => "examiner@examshield.demo", Role.Invigilator => "invigilator@examshield.demo", _ => "admin@examshield.demo" };
-        Error = null;
-    }
-
-    private async Task SignIn()
-    {
-        Busy = true; Error = null;
-        var result = await Store.SignInAsync(Model.Identity, Model.Password, Role);
-        Busy = false;
-        if (!result.Succeeded) { Error = result.Error; return; }
-        Navigation.NavigateTo(Role switch { Role.Examiner => "/examiner?demoRole=Examiner", Role.Invigilator => "/invigilator?demoRole=Invigilator", _ => "/admin?demoRole=SuperAdmin" });
-    }
-
-    private static string RoleName(Role role) => role switch { Role.SuperAdmin => "Admin", Role.Examiner => "Examiner", _ => "Invigilator" };
-    private sealed class LoginModel
-    {
-        [Required] public string Identity { get; set; } = string.Empty;
-        [Required] public string Password { get; set; } = string.Empty;
-    }
-}

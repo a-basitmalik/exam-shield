@@ -102,6 +102,27 @@ public static partial class QuestionImporter
     {
         using var pdf = PdfDocument.Open(stream);
         var lines = new List<Line>();
+        // The ExamShield fillable PDF keeps what was typed in form boxes. When any box is filled, only the boxes are read
+        // (the page text is just instructions and samples).
+        if (pdf.TryGetForm(out var form) && form is not null)
+        {
+            static int Order(string n) => n.StartsWith("mcq", StringComparison.OrdinalIgnoreCase) ? 0 : n.StartsWith("short", StringComparison.OrdinalIgnoreCase) ? 1 : n.StartsWith("long", StringComparison.OrdinalIgnoreCase) ? 2 : 3;
+            var boxes = Enumerable.Range(1, pdf.NumberOfPages).SelectMany(n => form.GetFieldsForPage(n)).OfType<UglyToad.PdfPig.AcroForms.Fields.AcroTextField>()
+                .Select(f => (Name: f.Information.PartialName ?? "", Text: f.Value ?? ""))
+                .Where(f => !string.IsNullOrWhiteSpace(f.Text)).OrderBy(f => Order(f.Name)).ThenBy(f => f.Name, StringComparer.OrdinalIgnoreCase).ToList();
+            if (boxes.Count > 0)
+            {
+                foreach (var box in boxes)
+                {
+                    lines.AddRange(box.Text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n').Select(l => new Line(l)));
+                    lines.Add(new Line(""));
+                }
+                return lines;
+            }
+            var allFields = Enumerable.Range(1, pdf.NumberOfPages).SelectMany(n => form.GetFieldsForPage(n)).OfType<UglyToad.PdfPig.AcroForms.Fields.AcroTextField>().ToList();
+            if (allFields.Any(f => (f.Information.PartialName ?? "").StartsWith("mcq", StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidDataException("This ExamShield form is empty. Type your questions into the grey boxes, save the PDF (do not print it to a new PDF), then upload it again.");
+        }
         foreach (var page in pdf.GetPages())
             lines.AddRange(ContentOrderTextExtractor.GetText(page).Split('\n').Select(l => new Line(l.TrimEnd('\r'))));
         if (lines.All(l => string.IsNullOrWhiteSpace(l.Text)))

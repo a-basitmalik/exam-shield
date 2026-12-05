@@ -1,8 +1,14 @@
 @page "/invigilator"
 @page "/admin/monitor"
+@page "/admin/exam-control"
+@page "/invigilator/candidate"
+@page "/invigilator/timeline"
+@page "/invigilator/announcements"
+@page "/invigilator/assistance"
 @using ExamShield.Web.Backend
 @implements IDisposable
 @inject ExamRepository Repo
+@inject ExamShield.Web.Backend.SubjectScope Scope
 @inject DemoStore Store
 
 <PageTitle>Live monitor · ExamShield</PageTitle>
@@ -18,12 +24,12 @@
 @if (Exam is not null)
 {
     var now = Repo.NowMs;
-    var closes = Exam.StartsAtMs + Exam.DurationMinutes * 60_000L;
+    var closes = ExamRepository.DeadlineMs(Exam, 0);
     <div class="session-ribbon">
         <div><span class="eyebrow">Opens</span><strong>@Local(Exam.StartsAtMs)</strong></div>
         <div><span class="eyebrow">Closes</span><strong>@Local(closes)</strong></div>
         <div class="session-countdown"><span class="eyebrow">@(now < Exam.StartsAtMs ? "Opens in" : now < closes ? "Time remaining" : "State")</span><strong>@(now < Exam.StartsAtMs ? Left(Exam.StartsAtMs - now) : now < closes ? Left(closes - now) : "Closed")</strong></div>
-        <div><span class="eyebrow">Test code</span><strong>@(Exam.AccessCode ?? "None")</strong></div>
+        <div><span class="eyebrow">Test code</span><strong id="invigilator-access-code">@(Exam.AccessCode ?? "None")</strong></div>
     </div>
     <div class="stat-grid compact-stats">
         <StatTile Icon="users" Value="@Rows.Count.ToString()" Label="Assigned" />
@@ -37,7 +43,7 @@
         <GlassCard Title="Candidates" Eyebrow="@($"{Visible.Count()} shown")" Class="span-two">
             <div class="filter-row workspace-filter">
                 <div class="search-field"><span>⌕</span><input placeholder="Search number or name" @bind="Search" @bind:event="oninput" /></div>
-                <select @bind="Filter"><option>All</option><option>Working</option><option>Not started</option><option>Submitted</option><option>Locked</option><option>Offline</option><option>Events</option></select>
+                <select @bind="Filter"><option>All</option><option>Awaiting start</option><option>Working</option><option>Not started</option><option>Submitted</option><option>Locked</option><option>Offline</option><option>Events</option></select>
             </div>
             <div class="table-wrap">
                 <table class="glass-table">
@@ -73,9 +79,15 @@
                     <div class="action-stack">
                         <GlassButton OnClick="SaveExtra">Set extra time</GlassButton>
                         <GlassButton OnClick="() => MessageFor = Selected.CandidateId">Message this candidate</GlassButton>
+                        <GlassButton OnClick="() => WatchOpen = true">Camera &amp; mic</GlassButton>
                         @if (Selected.AttemptId is { } lid && Selected.State == "Locked") { <GlassButton Variant="primary" OnClick="() => Approve(lid)">Allow to continue</GlassButton> }
                         @if (Selected.AttemptId is { } aid && Selected.State is "Working" or "Offline" or "Locked") { <GlassButton OnClick="() => ConfirmSubmit = aid">Submit test for candidate</GlassButton> }
-                        @if (Selected.AttemptId is { } rid && Selected.State is "Submitted" or "Auto-submitted") { <GlassButton OnClick="() => Reopen(rid)">Reopen test</GlassButton> }
+                        @if (Selected.State == "Awaiting start")
+                        {
+                            <GlassButton Variant="primary" OnClick="() => ReviewStart(Selected.CandidateId)">Review check-in photo</GlassButton>
+                            <GlassButton OnClick="() => BeginReject(Selected.CandidateId)">Decline start request</GlassButton>
+                        }
+                        @if (Selected.ReopenRequested && Selected.AttemptId is { } rid) { <GlassButton OnClick="() => Reopen(rid)">Approve reopen request</GlassButton> }
                     </div>
                     <h3 style="margin:18px 0 8px;font-size:.8rem">Event log</h3>
                     <div class="notification-list">
@@ -103,14 +115,30 @@
     <ChildContent><div class="field-group"><label for="msg">Message shown in the candidate's test</label><textarea id="msg" @bind="MessageText" rows="4"></textarea></div></ChildContent>
     <Actions><GlassButton OnClick="() => MessageFor = null">Cancel</GlassButton><GlassButton Variant="primary" OnClick="SendMessage">Send</GlassButton></Actions>
 </GlassModal>
+<GlassModal Open="@(RejectCandidate is not null)" Title="Decline start request" OnClose="() => RejectCandidate = null">
+    <ChildContent>
+        <div class="field-group"><label for="reject-reason">Reason shown to the student</label><textarea id="reject-reason" maxlength="240" @bind="RejectReason"></textarea></div>
+        @if (RejectError is not null) { <p role="alert" class="form-error">@RejectError</p> }
+    </ChildContent>
+    <Actions><GlassButton OnClick="() => RejectCandidate = null">Back</GlassButton><GlassButton Variant="danger" OnClick="RejectStart">Confirm decline</GlassButton></Actions>
+</GlassModal>
 <GlassModal Open="@(ConfirmSubmit is not null)" Title="Submit this candidate's test?" Icon="!" OnClose="() => ConfirmSubmit = null">
     <ChildContent><p>Their saved answers are submitted now and their test closes. You can reopen it afterwards if needed.</p></ChildContent>
     <Actions><GlassButton OnClick="() => ConfirmSubmit = null">Cancel</GlassButton><GlassButton Variant="primary" OnClick="ForceSubmit">Submit test</GlassButton></Actions>
 </GlassModal>
 <GlassModal Open="ConfirmClose" Title="Close the test for everyone?" Icon="!" OnClose="() => ConfirmClose = false">
-    <ChildContent><p>The test closes now. Every candidate who is still working has their answers submitted automatically (candidates with extra time keep it).</p></ChildContent>
+    <ChildContent><p>This closes the exam for everyone, including students with extra time. Saved answers are submitted automatically.</p></ChildContent>
     <Actions><GlassButton OnClick="() => ConfirmClose = false">Cancel</GlassButton><GlassButton Variant="primary" OnClick="CloseNow">Close test</GlassButton></Actions>
 </GlassModal>
+<GlassModal Open="@(ReviewCandidate is not null)" Title="Review check-in photo" OnClose="() => ReviewCandidate = null">
+    <ChildContent>
+        <p>Check that the photo shows the candidate before approving their start.</p>
+        <img src="@($"/api/staff/check-in/{ExamId}/{ReviewCandidate}/photo")" alt="Candidate check-in photo" class="check-in-photo" />
+        <label class="ops-checkbox"><input type="checkbox" @bind="PhotoReviewed" /> I checked the candidate’s photo</label>
+    </ChildContent>
+    <Actions><GlassButton OnClick="() => ReviewCandidate = null">Back</GlassButton><GlassButton Variant="primary" Disabled="@(!PhotoReviewed)" OnClick="ApproveStart">Approve start after check-in</GlassButton></Actions>
+</GlassModal>
+<LiveViewModal Open="@(WatchOpen && Selected is not null)" Kind="@CandidateKind" TargetId="@(Selected?.CandidateId ?? Guid.Empty)" Name="@(Selected is null ? "" : Selected.Name)" OnClose="() => WatchOpen = false" />
 <ToastHost Title="@ToastTitle" Message="@Toast" OnDismiss="() => Toast = null" />
 
 @code {
@@ -120,6 +148,8 @@
     private List<ExamRepository.MonitorRow> Rows { get; set; } = [];
     private List<EventRow> Events { get; set; } = [];
     private List<MessageRow> Messages { get; set; } = [];
+    private bool WatchOpen;
+    private const string CandidateKind = "candidate";
     private Guid? SelectedId { get; set; }
     private ExamRepository.MonitorRow? Selected => Rows.FirstOrDefault(r => r.CandidateId == SelectedId);
     private string Search { get; set; } = "";
@@ -129,6 +159,12 @@
     private string MessageText { get; set; } = "";
     private Guid? ConfirmSubmit { get; set; }
     private bool ConfirmClose { get; set; }
+    private Guid? ReviewCandidate;
+    private bool PhotoReviewed;
+    private Guid? RejectCandidate;
+    private Guid RejectExam;
+    private string RejectReason = "";
+    private string? RejectError;
     private string? Toast { get; set; }
     private string ToastTitle { get; set; } = "";
     private System.Threading.Timer? _timer;
@@ -140,7 +176,14 @@
 
     protected override async Task OnInitializedAsync()
     {
-        Exams = (await Repo.GetExamsAsync()).Where(e => e.Status is not (ExamStatus.Draft or ExamStatus.Cancelled)).ToList();
+        var all = (await Repo.GetExamsAsync()).Where(e => e.Status is not (ExamStatus.Draft or ExamStatus.Cancelled));
+        if (Store.CurrentUser is { Role: not Role.SuperAdmin } me)
+        {
+            // Invigilators only see the exams an administrator assigned to them, whatever the subject.
+            var mine = await Repo.GetInvigilatorExamIdsAsync(me.Id);
+            all = all.Where(e => mine.Contains(e.Id));
+        }
+        Exams = all.ToList();
         ExamId = Exams.FirstOrDefault(e => e.Status == ExamStatus.Running)?.Id ?? Exams.FirstOrDefault()?.Id ?? Guid.Empty;
         await Reload();
         _timer = new System.Threading.Timer(_ => InvokeAsync(async () => { await Reload(); StateHasChanged(); }), null, 3000, 3000);
@@ -156,7 +199,14 @@
 
     private async Task ChangeExam(ChangeEventArgs e) { ExamId = Guid.Parse((string)e.Value!); SelectedId = null; await Reload(); }
     private async Task Select(Guid id) { SelectedId = id; Extra = Rows.First(r => r.CandidateId == id).ExtraMinutes; await Reload(); }
-    private async Task SaveExtra() { if (Selected is null) return; await Repo.SetExtraTimeAsync(ExamId, Selected.CandidateId, Extra, Who); await Reload(); Show("Extra time saved", $"{Selected.Number} now ends at {Local(Selected.DeadlineMs)}."); }
+    private async Task SaveExtra()
+    {
+        if (Selected is null) return;
+        try { await Repo.SetExtraTimeAsync(ExamId, Selected.CandidateId, Extra, Who); }
+        catch (ArgumentException ex) { Show("Check extra time", ex.Message); return; }
+        await Reload();
+        Show("Extra time saved", $"{Selected.Number} now ends at {Local(Selected.DeadlineMs)}.");
+    }
     private async Task SendMessage()
     {
         try { await Repo.SendMessageAsync(ExamId, MessageFor == Guid.Empty ? null : MessageFor, MessageText, Who); }
@@ -165,9 +215,36 @@
     }
     private async Task ForceSubmit() { var id = ConfirmSubmit!.Value; ConfirmSubmit = null; var r = await Repo.SubmitAsync(id, automatic: false, by: Who); await Reload(); Show("Test submitted", $"Receipt {r.ReceiptCode}."); }
     private async Task Approve(Guid attemptId) { await Repo.ApproveContinueAsync(attemptId, Who); await Reload(); Show("Candidate allowed to continue", "They can open the test again from their next sign-in."); }
-    private async Task Reopen(Guid attemptId) { await Repo.ReopenAsync(attemptId, Who); await Reload(); Show("Test reopened", "The candidate can continue until their end time."); }
+    private void ReviewStart(Guid candidateId) { ReviewCandidate = candidateId; PhotoReviewed = false; }
+    private void BeginReject(Guid candidateId) { RejectCandidate = candidateId; RejectExam = ExamId; RejectReason = ""; RejectError = null; }
+    private async Task RejectStart()
+    {
+        if (RejectCandidate is not Guid candidateId) return;
+        try
+        {
+            var rejected = await Repo.RejectStartAsync(RejectExam, candidateId, RejectReason, Who);
+            RejectCandidate = null;
+            await Reload();
+            Show(rejected ? "Start request declined" : "Request unavailable", rejected ? "The student can read the reason and request again." : "This request is no longer pending.");
+        }
+        catch (ArgumentException ex) { RejectError = ex.Message; }
+    }
+    private async Task ApproveStart()
+    {
+        if (ReviewCandidate is not Guid candidateId || !PhotoReviewed) return;
+        var approved = await Repo.ApproveStartAsync(ExamId, candidateId, Who, reviewedPhoto: true);
+        ReviewCandidate = null;
+        await Reload();
+        Show(approved ? "Start approved" : "Approval unavailable", approved ? "The candidate can now start the test." : "The request is no longer pending or the test has closed.");
+    }
+    private async Task Reopen(Guid attemptId)
+    {
+        var reopened = await Repo.ReopenAsync(attemptId, Who);
+        await Reload();
+        Show(reopened ? "Test reopened" : "Reopen unavailable", reopened ? "The candidate can continue until their end time." : "The request is no longer eligible.");
+    }
     private async Task OpenNow() { await Repo.OpenNowAsync(ExamId); await Reload(); Show("Test opened", $"Candidates can start now. It closes at {Local(Exam!.StartsAtMs + Exam.DurationMinutes * 60_000L)}."); }
-    private async Task CloseNow() { ConfirmClose = false; await Repo.CloseNowAsync(ExamId); await Repo.AutoSubmitDueAsync(); await Reload(); Show("Test closed", "Working candidates without extra time were submitted."); }
+    private async Task CloseNow() { ConfirmClose = false; await Repo.CloseNowAsync(ExamId); await Repo.AutoSubmitDueAsync(); await Reload(); Show("Test closed", "Working candidates’ answers were submitted."); }
     private void Show(string t, string m) { ToastTitle = t; Toast = m; }
 
     private static string Local(long ms, bool seconds = false) => DateTimeOffset.FromUnixTimeMilliseconds(ms).ToOffset(TimeSpan.FromHours(5)).ToString(seconds ? "HH:mm:ss" : "HH:mm") + (seconds ? "" : " PKT");

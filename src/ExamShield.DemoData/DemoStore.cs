@@ -43,6 +43,9 @@ public sealed class DemoStore :
     public User? CurrentUser { get; private set; }
     public event Action? Changed;
 
+    // The staff portal uses this identity for its remaining simulation-only views.
+    public void SetStaffContext(User user) => CurrentUser = user;
+
     private void Seed()
     {
         lock (_sync)
