@@ -12,7 +12,7 @@ fi
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 compiler_cache="$(mktemp -d)"
 xcrun swiftc -O -module-cache-path "$compiler_cache" -target "${EXAMSHIELD_ARCH:-$(uname -m)}-apple-macos13" \
-    -o "$app/Contents/MacOS/ExamShieldStudent" ExamShieldStudent.swift LocalJournal.swift -framework AppKit -framework WebKit -framework Security -framework AutomaticAssessmentConfiguration -framework Vision
+    -o "$app/Contents/MacOS/ExamShieldStudent" ExamShieldStudent.swift LocalJournal.swift -framework AppKit -framework WebKit -framework Security -framework AutomaticAssessmentConfiguration -framework Vision -framework IOKit -framework CryptoKit
 cp Info.plist "$app/Contents/Info.plist"
 plutil -replace ExamShieldURL -string "$url" "$app/Contents/Info.plist"
 if [[ -n "${EXAMSHIELD_KIOSK_EXIT_CODE:-}" || "${EXAMSHIELD_KIOSK:-}" == "1" ]]; then

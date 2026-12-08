@@ -30,6 +30,14 @@ public sealed class ExamDbContext(DbContextOptions<ExamDbContext> options) : DbC
     public DbSet<IdentityCheckRow> IdentityChecks => Set<IdentityCheckRow>();
     public DbSet<SubmissionArchiveRow> SubmissionArchives => Set<SubmissionArchiveRow>();
     public DbSet<DraftRecoveryRow> DraftRecoveries => Set<DraftRecoveryRow>();
+    public DbSet<SyncAccountRow> SyncAccounts => Set<SyncAccountRow>();
+    public DbSet<SyncPendingRow> SyncPending => Set<SyncPendingRow>();
+    public DbSet<SettingRow> Settings => Set<SettingRow>();
+    public DbSet<AttendanceRow> Attendance => Set<AttendanceRow>();
+    public DbSet<EvidenceRow> Evidence => Set<EvidenceRow>();
+    public DbSet<GroupRow> Groups => Set<GroupRow>();
+    public DbSet<GroupMemberRow> GroupMembers => Set<GroupMemberRow>();
+    public DbSet<GroupInvigilatorRow> GroupInvigilators => Set<GroupInvigilatorRow>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -51,6 +59,12 @@ public sealed class ExamDbContext(DbContextOptions<ExamDbContext> options) : DbC
         b.Entity<IdentityCheckRow>().HasIndex(x => x.SessionId).IsUnique();
         b.Entity<SubmissionArchiveRow>().HasIndex(x => new { x.AttemptId, x.Revision }).IsUnique();
         b.Entity<DraftRecoveryRow>().HasIndex(x => new { x.AttemptId, x.Digest }).IsUnique();
+        b.Entity<SyncPendingRow>().HasKey(x => new { x.ExamId, x.CandidateId });
+        b.Entity<SyncPendingRow>().HasIndex(x => x.DeviceId);
+        b.Entity<AttendanceRow>().HasKey(x => new { x.ExamId, x.CandidateId });
+        b.Entity<EvidenceRow>().HasIndex(x => x.CandidateId);
+        b.Entity<GroupMemberRow>().HasKey(x => new { x.GroupId, x.CandidateId });
+        b.Entity<GroupInvigilatorRow>().HasKey(x => new { x.GroupId, x.StaffId });
     }
 }
 
@@ -90,6 +104,10 @@ public sealed class CandidateRow
     public bool Active { get; set; } = true;
     public string Subjects { get; set; } = "";       // subjects the student is enrolled in, separated by ;
     public long LastSeenMs { get; set; }
+    public string? ActiveSessionId { get; set; }      // the only session allowed to use the account (one computer at a time)
+    public string? ActiveDevice { get; set; }         // digest of that computer or browser
+    public string ActiveDeviceLabel { get; set; } = "";
+    public long ActiveSeenMs { get; set; }
 }
 
 public sealed class ExamRow
@@ -112,6 +130,8 @@ public sealed class ExamRow
     public bool BlockClipboard { get; set; } = true;
     public bool RequireApp { get; set; }            // only on approved computers running the ExamShield app
     public long? ClosedAtMs { get; set; }
+    public bool RequireAttendance { get; set; }     // only students marked present can start
+    public long? AccessOpenedMs { get; set; }       // the invigilator pressed Start exam: everyone present gets access
 }
 
 public sealed class QuestionRow

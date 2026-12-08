@@ -23,13 +23,17 @@ internal static class Program
     }
 }
 
-internal sealed record HostConfig(Uri Url, bool Kiosk, string ExitCode)
+internal sealed record HostConfig(Uri Url, bool Kiosk, string ExitCode, string SyncUser, string SyncPassword)
 {
+    public const string Version = "1.2";
+
     public static HostConfig Load()
     {
         var url = "https://examshield.nalexustechnologies.com/candidate/";
         var kiosk = true;
         var exit = "";
+        var syncUser = "upload";            // the account that uploads saved work, signed in or not
+        var syncPassword = "upload1234";
         var path = Path.Combine(AppContext.BaseDirectory, "examshield.json");
         if (File.Exists(path))
         {
@@ -37,10 +41,12 @@ internal sealed record HostConfig(Uri Url, bool Kiosk, string ExitCode)
             url = json?["url"]?.GetValue<string>() ?? url;
             kiosk = json?["kiosk"]?.GetValue<bool>() ?? kiosk;
             exit = json?["exitCode"]?.GetValue<string>() ?? "";
+            syncUser = json?["syncUser"]?.GetValue<string>() ?? syncUser;
+            syncPassword = json?["syncPassword"]?.GetValue<string>() ?? syncPassword;
         }
         url = Environment.GetEnvironmentVariable("EXAMSHIELD_URL") ?? url;
         if (Environment.GetEnvironmentVariable("EXAMSHIELD_KIOSK") is { } k) kiosk = k != "0";
-        return new HostConfig(new Uri(url), kiosk, Environment.GetEnvironmentVariable("EXAMSHIELD_EXIT_CODE") ?? exit);
+        return new HostConfig(new Uri(url), kiosk, Environment.GetEnvironmentVariable("EXAMSHIELD_EXIT_CODE") ?? exit, syncUser, syncPassword);
     }
 }
 
@@ -93,6 +99,8 @@ internal sealed class ShellForm : Form
     private readonly HttpClient http = new() { Timeout = TimeSpan.FromSeconds(8) };
     private bool inTest;
     private bool locked;
+    private bool offlinePage;                 // showing the copy of the exam site saved on this computer
+    private CoreWebView2Environment? environment;
     private bool exiting;
     private readonly System.Windows.Forms.Timer guard = new() { Interval = 400 };
 
@@ -211,6 +219,7 @@ internal sealed class ShellForm : Form
     {
         var data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ExamShield Student", "webview");
         var env = await CoreWebView2Environment.CreateAsync(userDataFolder: data);
+        environment = env;
         await web.EnsureCoreWebView2Async(env);
         var core = web.CoreWebView2;
         core.Settings.AreDevToolsEnabled = false;
@@ -222,7 +231,7 @@ internal sealed class ShellForm : Form
         core.Settings.IsGeneralAutofillEnabled = false;
         core.Settings.IsSwipeNavigationEnabled = false;
         core.Settings.IsPinchZoomEnabled = false;
-        core.Settings.UserAgent += $" ExamShieldStudent/1.1 (Windows)";
+        core.Settings.UserAgent += $" ExamShieldStudent/{HostConfig.Version} (Windows)";
         await core.AddScriptToExecuteOnDocumentCreatedAsync(Bridge.Script.Replace("KIOSK_ENABLED", config.Kiosk ? "true" : "false"));
         core.NavigationStarting += (_, e) => { if (!IsCandidate(e.Uri) && e.Uri != "about:blank" && !e.Uri.StartsWith("data:")) e.Cancel = true; };
         core.NewWindowRequested += (_, e) => e.Handled = true;
@@ -231,12 +240,36 @@ internal sealed class ShellForm : Form
             var media = e.PermissionKind is CoreWebView2PermissionKind.Camera or CoreWebView2PermissionKind.Microphone;
             e.State = media && IsCandidate(core.Source) ? CoreWebView2PermissionState.Allow : CoreWebView2PermissionState.Deny;
         };
-        core.NavigationCompleted += (_, e) => { if (!e.IsSuccess && e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled) ShowOffline(); };
+        // Without a connection the saved copy of the exam site is served at its real address, so it keeps its storage and same-origin calls.
+        var origin = config.Url.GetLeftPart(UriPartial.Authority);
+        core.AddWebResourceRequestedFilter(origin + "/candidate*", CoreWebView2WebResourceContext.Document);
+        core.WebResourceRequested += (_, e) =>
+        {
+            if (!offlinePage || !IsCandidate(e.Request.Uri) || environment is null) return;
+            try
+            {
+                if (journal.Get("bundle")?.GetValue<string>() is not { Length: > 1000 } page) return;
+                var body = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(page));
+                e.Response = environment.CreateWebResourceResponse(body, 200, "OK", "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store");
+            }
+            catch (Exception) { /* fall through to the network error page */ }
+        };
+        core.NavigationCompleted += (_, e) =>
+        {
+            if (e.IsSuccess || e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
+            if (!offlinePage && HasOfflineCopy()) { offlinePage = true; core.Navigate(config.Url.AbsoluteString()); return; }
+            ShowOffline();
+        };
         core.WebMessageReceived += OnMessage;
         core.Navigate(config.Url.AbsoluteString());
         presence.Start();
         _ = SendPresenceAsync();
         web.Focus();
+    }
+
+    private bool HasOfflineCopy()
+    {
+        try { return journal.List("bundle").Contains("bundle"); } catch (Exception) { return false; }
     }
 
     private void ShowOffline()
@@ -256,6 +289,11 @@ internal sealed class ShellForm : Form
         {
             if (body?["inTest"] is JsonValue t && t.TryGetValue<bool>(out var flag)) { inTest = flag; SetLocked(flag); }
             if (body?["logout"] is JsonValue l && l.TryGetValue<bool>(out var lo) && lo) { inTest = false; Exit(); }
+            if (body?["goOnline"] is JsonValue g && g.TryGetValue<bool>(out var online) && online && !inTest)
+            {
+                offlinePage = false;              // the saved copy reached the server again: load the live site
+                web.CoreWebView2.Navigate(config.Url.AbsoluteString());
+            }
             return;
         }
         if (id is null) return;
@@ -266,7 +304,7 @@ internal sealed class ShellForm : Form
             else if (name == "examshieldSpelling") result = Array.Empty<string>();   // WebView2 underlines misspellings natively
             else error = "Unknown handler";
         }
-        catch (Exception ex) { error = ex is IOException ? "Could not access the local JSON copy" : "Invalid local backup request"; }
+        catch (Exception ex) { error = ex is IOException or System.Security.Cryptography.CryptographicException ? "Could not use the encrypted copy on this computer" : "Invalid local backup request"; }
         web.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new { id, result, error }));
     }
 
@@ -276,11 +314,21 @@ internal sealed class ShellForm : Form
         if (op == "assessment") return config.Kiosk ? "managed" : "standard";
         if (op == "device") return journal.WorkstationToken;
         if (op == "faceCount") throw new NotSupportedException();
+        var name = body?["name"]?.GetValue<string>() ?? "";
+        switch (op)
+        {
+            case "capabilities": return new JsonObject { ["vault"] = 1, ["offline"] = 1, ["platform"] = "Windows", ["version"] = HostConfig.Version, ["offlinePage"] = offlinePage };
+            case "syncCredentials": return new JsonObject { ["username"] = config.SyncUser, ["password"] = config.SyncPassword };
+            case "vaultList": return journal.List(body?["prefix"]?.GetValue<string>() ?? "");
+            case "vaultGet": return journal.Get(name);
+            case "vaultPut": journal.Put(name, body?["value"] ?? throw new InvalidDataException()); return true;
+            case "vaultDelete": journal.Delete(name); return true;
+        }
         var attempt = Guid.Parse(body?["attemptId"]?.GetValue<string>() ?? throw new InvalidDataException());
         switch (op)
         {
-            case "read": { var json = journal.Read(attempt); return json is null ? null : JsonNode.Parse(json); }
-            case "write": journal.Write((body?["snapshot"] ?? throw new InvalidDataException()).ToJsonString(), attempt); return true;
+            case "read": return journal.Read(attempt);
+            case "write": journal.Write(body?["snapshot"] ?? throw new InvalidDataException(), attempt); return true;
             case "clear": journal.Clear(attempt); return true;
             default: throw new InvalidDataException();
         }
@@ -291,7 +339,7 @@ internal sealed class ShellForm : Form
         try
         {
             var request = new HttpRequestMessage(HttpMethod.Post, new Uri(config.Url, "/api/candidate/workstation"))
-            { Content = JsonContent.Create(new { name = Environment.MachineName, platform = "Windows", version = "1.1" }) };
+            { Content = JsonContent.Create(new { name = Environment.MachineName, platform = "Windows", version = HostConfig.Version }) };
             request.Headers.Add("X-ExamShield-Device", journal.WorkstationToken);
             using var _ = await http.SendAsync(request);
         }

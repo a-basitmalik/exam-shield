@@ -56,7 +56,7 @@ case "$mode" in
         stage_pid=$!
         trap 'kill "$stage_pid" 2>/dev/null || true; wait "$stage_pid" 2>/dev/null || true' EXIT
         wait_for_web http://127.0.0.1:14330
-        curl -fsS http://127.0.0.1:14330/candidate/ | grep -q 'candidate.js?v=14'
+        curl -fsS http://127.0.0.1:14330/candidate/ | grep -q 'candidate.js?v=17'
         touch "$build/staged"
         printf 'Staged release against a copy of the live database.\n'
         ;;
@@ -92,7 +92,7 @@ case "$mode" in
         ln -s "$build/app" "$active"
         systemctl start "$unit"
         wait_for_web http://127.0.0.1:4330
-        curl -fsS http://127.0.0.1:4330/candidate/ | grep -q 'candidate.js?v=14'
+        curl -fsS http://127.0.0.1:4330/candidate/ | grep -q 'candidate.js?v=17'
         trap - EXIT
         printf 'Activated %s. ExamShield is serving the updated client.\n' "$release"
         ;;

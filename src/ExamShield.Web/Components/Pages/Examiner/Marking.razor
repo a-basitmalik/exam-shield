@@ -173,6 +173,12 @@
                         }
                     </div>
                     <p class="mk-muted">Score @RowScore(Row).ToString("0.#") / @Grid.Questions.Sum(q => q.Marks)</p>
+                    @if (Sheet?.Released == true) { <p class="mk-ok">Marks submitted. The student can see the result.</p> }
+                    else
+                    {
+                        <button class="mk-btn primary" disabled="@(Sheet?.FullyMarked != true)" title="@(Sheet?.FullyMarked != true ? "Mark every written question first" : null)" @onclick="SubmitMarks">Submit marks to student</button>
+                        @if (Sheet?.FullyMarked != true) { <p class="mk-muted">Mark every written question, then submit. The result appears on the student's screen straight away.</p> }
+                    }
                 </div>
             </aside>
         </div>
@@ -297,6 +303,14 @@
         }
         await LoadSheet();
         Saved = $"Saved: candidate {cand}, question {number}.";
+    }
+
+    private async Task SubmitMarks()
+    {
+        var error = await Repo.ReleaseAttemptAsync(AttemptId);
+        if (error is not null) { Error = error; return; }
+        await LoadSheet();
+        Saved = $"Marks submitted for candidate {Row?.Number}. The result is on their screen now.";
     }
 
     private static double RowScore(ExamRepository.GridRow r) => r.Cells.Values.Sum(c => c.Awarded ?? 0);

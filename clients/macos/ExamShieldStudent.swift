@@ -13,6 +13,10 @@ let allowedHost = examURL.host ?? ""
 let kiosk = Bundle.main.object(forInfoDictionaryKey: "ExamShieldKiosk") as? Bool ?? false
 let exitCode = Bundle.main.object(forInfoDictionaryKey: "ExamShieldExitCode") as? String
 let managedAssessment = Bundle.main.object(forInfoDictionaryKey: "ExamShieldManagedAssessment") as? Bool ?? false
+/// The service account the app uses to upload saved work, signed in or not.
+let syncUser = Bundle.main.object(forInfoDictionaryKey: "ExamShieldSyncUser") as? String ?? "upload"
+let syncPassword = Bundle.main.object(forInfoDictionaryKey: "ExamShieldSyncPassword") as? String ?? "upload1234"
+let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.4"
 
 /// Reports whether a test is open and bridges fullscreen in local kiosk mode.
 let bridgeScript = """
@@ -66,8 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         web.uiDelegate = self
         web.allowsBackForwardNavigationGestures = false
         web.allowsMagnification = false
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.2"
-        web.customUserAgent = (web.value(forKey: "userAgent") as? String ?? "") + " ExamShieldStudent/\(version)"
+        web.customUserAgent = (web.value(forKey: "userAgent") as? String ?? "") + " ExamShieldStudent/\(appVersion)"
 
         if kiosk {
             window = KioskWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false, screen: screen)
@@ -174,6 +177,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             inTest = false
             NSApp.terminate(nil)
         }
+        if body["goOnline"] as? Bool == true && !inTest {  // the offline copy found the server again
+            offlineShown = false
+            web.load(URLRequest(url: examURL, cachePolicy: .reloadIgnoringLocalCacheData))
+        }
     }
 
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping (Any?, String?) -> Void) {
@@ -227,6 +234,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
         guard let journal else { reply(nil, "Local backup directory is unavailable"); return }
         if operation == "device" { reply(journal.workstationToken, nil); return }
+        if let result = handleVault(journal, operation, request, reply) { _ = result; return }
         guard let raw = request["attemptId"] as? String, let id = UUID(uuidString: raw) else {
             reply(nil, "Invalid attempt")
             return
@@ -242,6 +250,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             default: reply(nil, "Unknown backup operation")
             }
         } catch { reply(nil, "Could not access the local JSON copy") }
+    }
+
+    /// Encrypted storage for the page: offline tests, answers waiting to upload and the offline copy of the site.
+    private func handleVault(_ journal: LocalJournal, _ operation: String, _ request: [String: Any], _ reply: @escaping (Any?, String?) -> Void) -> Bool? {
+        let name = request["name"] as? String ?? ""
+        do {
+            switch operation {
+            case "capabilities":
+                reply(["vault": 1, "offline": 1, "platform": "macOS", "version": appVersion, "offlinePage": offlineShown], nil)
+            case "syncCredentials":
+                reply(["username": syncUser, "password": syncPassword], nil)
+            case "vaultList":
+                reply(journal.list(request["prefix"] as? String ?? ""), nil)
+            case "vaultGet":
+                reply(try journal.get(name) ?? NSNull(), nil)
+            case "vaultPut":
+                guard let value = request["value"] else { reply(nil, "Nothing to save"); return true }
+                try journal.put(name, value)
+                reply(true, nil)
+            case "vaultDelete":
+                try journal.delete(name)
+                reply(true, nil)
+            default:
+                return nil
+            }
+        } catch { reply(nil, "Could not use the encrypted copy on this computer") }
+        return true
     }
 
     private func startAssessment(_ reply: @escaping (Any?, String?) -> Void) {
@@ -307,8 +342,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func webView(_ webView: WKWebView, createWebViewWith c: WKWebViewConfiguration, for a: WKNavigationAction, windowFeatures w: WKWindowFeatures) -> WKWebView? { nil }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation n: WKNavigation!, withError error: Error) { showOffline(error) }
     func webView(_ webView: WKWebView, didFail n: WKNavigation!, withError error: Error) { showOffline(error) }
+    private var offlineShown = false
     func showOffline(_ error: Error) {
         if (error as NSError).code == NSURLErrorCancelled { return }
+        // Run the copy of the exam site saved on this Mac: students sign in and work offline, and saved work uploads when the server is back.
+        if !offlineShown, let journal, let page = (try? journal.get("bundle")) as? String, page.count > 1000 {
+            offlineShown = true
+            web.loadHTMLString(page, baseURL: examURL)
+            return
+        }
         let html = "<body style='font-family:-apple-system;display:grid;place-items:center;height:90vh;color:#333'><div style='text-align:center'><h2>Cannot reach the exam server</h2><p>Check the internet connection.</p><button onclick=\"location.href='\(examURL.absoluteString)'\" style='font-size:16px;padding:10px 20px'>Try again</button></div></body>"
         web.loadHTMLString(html, baseURL: examURL)
     }

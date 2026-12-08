@@ -1,0 +1,289 @@
+@page "/admin/students/{Id:guid}"
+@page "/invigilator/students/{Id:guid}"
+@using ExamShield.Web.Backend
+@implements IDisposable
+@inject ExamRepository Repo
+@inject DemoStore Store
+@inject NavigationManager Nav
+
+<PageTitle>@(View?.Student.Name ?? "Student") · ExamShield</PageTitle>
+@if (Denied)
+{
+    <GlassCard><div class="empty-state"><h3>This student is not in your groups</h3><p>Ask an administrator to add the student to one of your groups.</p></div></GlassCard>
+    return;
+}
+@if (View is null) { <GlassCard><div class="empty-state"><h3>Loading…</h3></div></GlassCard> return; }
+@{ var s = View.Student; var now = Repo.NowMs; }
+
+<PageHeader Section="Student" Title="@($"{s.Number} · {s.Name}")" Description="Everything about this student: sign-in, computer, tests, answers, marks, alerts and recordings.">
+    <Actions>
+        <GlassButton Variant="primary" OnClick="() => WatchOpen = true">Camera &amp; microphone</GlassButton>
+        <GlassButton OnClick="SignOut">Sign out of all computers</GlassButton>
+        <a class="glass-button" href="javascript:history.back()">Back</a>
+    </Actions>
+</PageHeader>
+
+<div class="student-grid">
+    <GlassCard Title="Sign-in and computer" Eyebrow="@(View.Online ? "Logged in" : "Logged out")">
+        <div class="detail-grid">
+            <div><span>Status</span><strong>@(View.Online ? "Logged in" : "Logged out")</strong></div>
+            <div><span>Logged in on</span><strong>@(View.Online ? s.ActiveDeviceLabel : "—")</strong></div>
+            <div><span>Last seen</span><strong>@(Math.Max(s.LastSeenMs, s.ActiveSeenMs) is > 0 and var seen ? Local(seen) : "Never")</strong></div>
+            <div><span>Groups</span><strong>@(View.Groups.Count == 0 ? "None" : string.Join(", ", View.Groups))</strong></div>
+        </div>
+        <h3 class="mini-head">Computers used</h3>
+        @if (View.Computers.Count == 0) { <p class="ops-empty">No ExamShield app computer yet (browser only).</p> }
+        @foreach (var d in View.Computers)
+        {
+            <div class="device-line"><b>@d.Name</b> · @d.Platform · app @d.AppVersion · @d.Status<small>IP @d.LastIp · seen @Local(d.LastSeenMs)</small></div>
+        }
+    </GlassCard>
+
+    <GlassCard Title="Profile" Eyebrow="@(IsAdmin ? "Editable" : "Read only")">
+        @if (IsAdmin)
+        {
+            <div class="field-group"><label for="sd-name">Name</label><input id="sd-name" @bind="EditName" /></div>
+            <div class="field-group"><label for="sd-num">Username (candidate number)</label><input id="sd-num" @bind="EditNumber" /></div>
+            <div class="field-group"><label for="sd-email">Email</label><input id="sd-email" @bind="EditEmail" /></div>
+            <div class="field-group"><label>Subjects</label>
+                <div class="check-list short">
+                    @foreach (var sub in AllSubjects) { <label class="ops-checkbox"><input type="checkbox" checked="@EditSubjects.Contains(sub)" @onchange="e => { if ((bool)e.Value!) EditSubjects.Add(sub); else EditSubjects.Remove(sub); }" /> @sub</label> }
+                </div></div>
+            <div class="inline-actions">
+                <GlassButton Variant="primary" OnClick="SaveProfile">Save details</GlassButton>
+                <GlassButton OnClick="ToggleActive">@(s.Active ? "Disable account" : "Enable account")</GlassButton>
+            </div>
+            <div class="field-group" style="margin-top:12px"><label for="sd-pw">New password</label><input id="sd-pw" type="text" @bind="NewPassword" placeholder="At least 16 characters" /></div>
+            <GlassButton OnClick="ResetPassword">Set password</GlassButton>
+        }
+        else
+        {
+            <div class="detail-grid">
+                <div><span>Username</span><strong>@s.Number</strong></div><div><span>Email</span><strong>@s.Email</strong></div>
+                <div><span>Subjects</span><strong>@(s.Subjects.Length == 0 ? "None" : s.Subjects.Replace(";", ", "))</strong></div>
+                <div><span>Account</span><strong>@(s.Active ? "Active" : "Disabled")</strong></div>
+            </div>
+        }
+    </GlassCard>
+
+    <GlassCard Title="Alerts" Eyebrow="@($"{Events.Count(e => e.Status == "Open")} unread")" Class="span-two">
+        @if (Events.Count == 0) { <p class="ops-empty">No alerts recorded.</p> }
+        else
+        {
+            <div class="notification-list">
+                @foreach (var e in Events.Take(40))
+                {
+                    <div class="@(e.Status == "Open" ? "unread" : null)"><span class="activity-mark tone-@(e.Severity == 2 ? "critical" : "attention")"></span>
+                        <span><strong>@e.Type</strong><small>@e.Summary</small></span><time>@Local(e.AtMs, true)</time></div>
+                }
+            </div>
+            <div class="inline-actions"><GlassButton OnClick="MarkRead" Disabled="@(!Events.Any(e => e.Status == "Open"))">Mark all as read</GlassButton></div>
+        }
+    </GlassCard>
+
+    <GlassCard Title="Photos and voice recordings" Eyebrow="Kept on the student's computer until requested" Class="span-two">
+        @if (Evidence.Count == 0) { <p class="ops-empty">Nothing recorded.</p> }
+        else
+        {
+            <div class="table-wrap"><table class="glass-table">
+                <thead><tr><th>When</th><th>Reason</th><th>Type</th><th>Where it is</th><th></th></tr></thead>
+                <tbody>
+                    @foreach (var ev in Evidence)
+                    {
+                        <tr>
+                            <td>@Local(ev.AtMs, true)</td><td>@ev.Reason</td><td>@(ev.Kind == "photo" ? "Photo" : "Voice recording")</td>
+                            <td>@EvidenceState(ev)</td>
+                            <td class="evidence-actions">
+                                @if (ev.Status == ExamRepository.EvidenceDevice) { <GlassButton OnClick="() => RequestEvidence(ev.Id)">Request from computer</GlassButton> }
+                                @if (ev.Status == ExamRepository.EvidenceUploaded)
+                                {
+                                    @if (ev.Kind == "photo") { <a href="@($"/api/staff/evidence/{ev.Id}")" target="_blank" rel="noopener"><img class="evidence-thumb" src="@($"/api/staff/evidence/{ev.Id}")" alt="@ev.Reason" /></a> }
+                                    else { <audio controls preload="none" src="@($"/api/staff/evidence/{ev.Id}")"></audio> }
+                                    <a class="glass-button" href="@($"/api/staff/evidence/{ev.Id}?download=true")">Download</a>
+                                }
+                                @if (ev.Status != ExamRepository.EvidenceDeleteRequested) { <GlassButton Variant="danger" OnClick="() => ConfirmDelete = ev.Id">Delete</GlassButton> }
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table></div>
+            <p class="hint">A request is delivered the next time the student's computer is online with the ExamShield app open (within about 20 seconds). Deleting removes the server copy and the copy on the computer.</p>
+        }
+    </GlassCard>
+</div>
+
+<h2 class="section-title">Tests</h2>
+@if (View.Exams.Count == 0) { <GlassCard><p class="ops-empty">This student is not registered for any test.</p></GlassCard> }
+@foreach (var x in View.Exams)
+{
+    var e = x.Exam; var r = x.Row;
+    <GlassCard Title="@($"{e.Code} · {e.Title}")" Eyebrow="@(r?.State ?? "—")" Class="exam-card">
+        <div class="detail-grid">
+            <div><span>Window</span><strong>@Local(e.StartsAtMs) – @Local(ExamRepository.DeadlineMs(e, 0))</strong></div>
+            <div><span>This student ends</span><strong>@(r is null ? "—" : Local(r.DeadlineMs))@(r?.ExtraMinutes is { } xm && xm != 0 ? $" ({xm:+#;-#} min)" : "")</strong></div>
+            <div><span>Attendance</span><strong>@(x.Attendance is { Length: > 0 } a ? $"{a} · {x.AttendanceBy}" : "Not taken")</strong></div>
+            <div><span>Test access</span><strong>@(Access(e.Id) switch { ExamRepository.AccessGiven => "Given", ExamRepository.AccessBlocked => "Blocked", _ => "Waiting for Start exam" })</strong></div>
+            <div><span>Answered</span><strong>@(r is null ? "—" : $"{r.Answered} of {r.Total}")</strong></div>
+            <div><span>Submitted</span><strong>@(r?.SubmittedMs is { } sm ? Local(sm) : "No")</strong></div>
+            <div><span>Marks</span><strong>@(x.Sheet?.Score is { } sc ? $"{sc:0.##} / {x.Sheet.Total}" : "Not marked")@(x.Sheet?.Released == true ? " · released" : "")</strong></div>
+            <div><span>Saved on computer, not uploaded</span><strong>@(x.Sync is { Pending: > 0 } sy ? $"{sy.Pending} item(s) on {sy.Device}" : "Nothing")</strong></div>
+        </div>
+        <div class="action-stack row">
+            <GlassButton OnClick="() => Mark(e.Id, ExamRepository.Present)">Mark present</GlassButton>
+            <GlassButton OnClick="() => Mark(e.Id, ExamRepository.Absent)">Mark absent</GlassButton>
+            @if (Access(e.Id) == ExamRepository.AccessBlocked) { <GlassButton OnClick="() => Unblock(e.Id)">Unblock access</GlassButton> }
+            else { <GlassButton Variant="danger" OnClick="() => SetAccess(e.Id, false)">Block access</GlassButton> }
+            <GlassButton Disabled="@(x.Sync is not { Pending: > 0 })" OnClick="() => Fetch(e.Id)">Fetch latest</GlassButton>
+            @if (r?.AttemptId is { } aid)
+            {
+                @if (r.State == "Locked") { <GlassButton OnClick="() => AllowContinue(aid)">Allow to continue</GlassButton> }
+                @if (r.State is "Working" or "Offline" or "Locked") { <GlassButton OnClick="() => Submit(aid)">Submit test for student</GlassButton> }
+                @if (r.State is "Submitted" or "Auto-submitted") { <GlassButton OnClick="() => Reopen(aid)">Reopen test</GlassButton> }
+            }
+        </div>
+        <div class="inline-actions end-time">
+            <label for="@($"end-{e.Id}")">End time (PKT)</label>
+            <input id="@($"end-{e.Id}")" type="time" value="@EndValue(r)" @onchange="ev => SetEnd(e.Id, ev)" />
+            <GlassButton OnClick="() => SaveEnd(e)">Set end time</GlassButton>
+        </div>
+        @if (x.Sheet is { } sheet)
+        {
+            <details class="answers">
+                <summary>Questions: @sheet.Items.Count(i => Answered(i)) answered, @sheet.Items.Count(i => !Answered(i)) not answered</summary>
+                <div class="table-wrap"><table class="glass-table">
+                    <thead><tr><th>#</th><th>Question</th><th>Answer</th><th>Status</th><th>Marks</th></tr></thead>
+                    <tbody>
+                        @foreach (var i in sheet.Items)
+                        {
+                            <tr class="@(Answered(i) ? null : "unanswered")">
+                                <td>@i.Number</td><td>@Short(ExamRepository.PlainText(i.Stem), 90)</td>
+                                <td>@AnswerText(i)</td>
+                                <td>@(Answered(i) ? "Answered" : "Not answered")@(i.Flagged ? " · flagged" : "")</td>
+                                <td>@(i.Awarded is { } aw ? $"{aw:0.##}" : "–") / @i.Marks</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table></div>
+            </details>
+        }
+    </GlassCard>
+}
+
+<GlassModal Open="@(ConfirmDelete is not null)" Title="Delete this recording?" OnClose="() => ConfirmDelete = null">
+    <ChildContent><p>The server copy is deleted now, and the student's computer deletes its copy the next time it is online.</p></ChildContent>
+    <Actions><GlassButton OnClick="() => ConfirmDelete = null">Cancel</GlassButton><GlassButton Variant="danger" OnClick="DeleteEvidence">Delete</GlassButton></Actions>
+</GlassModal>
+<LiveViewModal Open="WatchOpen" Kind="candidate" TargetId="@Id" Name="@s.Name" OnClose="() => WatchOpen = false" />
+<ToastHost Title="@ToastTitle" Message="@Toast" OnDismiss="() => Toast = null" />
+
+@code {
+    [Parameter] public Guid Id { get; set; }
+    private bool IsAdmin => Nav.Uri.Contains("/admin/", StringComparison.OrdinalIgnoreCase);
+    private bool Denied, WatchOpen;
+    private ExamRepository.StudentOverview? View;
+    private List<EventRow> Events = [];
+    private List<EvidenceRow> Evidence = [];
+    private Dictionary<Guid, string?> AccessByExam = [];
+    private IReadOnlyList<string> AllSubjects = [];
+    private HashSet<string> EditSubjects = new(StringComparer.OrdinalIgnoreCase);
+    private string EditName = "", EditNumber = "", EditEmail = "", NewPassword = "";
+    private Dictionary<Guid, string> EndInput = [];
+    private Guid? ConfirmDelete;
+    private string? Toast;
+    private string ToastTitle = "";
+    private System.Threading.Timer? timer;
+    private string Who => Store.CurrentUser?.DisplayName ?? "Staff";
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (!IsAdmin && (Store.CurrentUser is null || !await Repo.CanSeeStudentAsync(Store.CurrentUser.Id, Id))) { Denied = true; return; }
+        await Reload(true);
+        timer = new System.Threading.Timer(_ => InvokeAsync(async () => { await Reload(false); StateHasChanged(); }), null, 6000, 6000);
+    }
+
+    private async Task Reload(bool form)
+    {
+        View = await Repo.GetStudentOverviewAsync(Id);
+        if (View is null) return;
+        Events = await Repo.GetStudentEventsAsync(Id);
+        Evidence = await Repo.GetEvidenceAsync(Id);
+        AccessByExam = [];
+        foreach (var x in View.Exams) AccessByExam[x.Exam.Id] = (await Repo.GetAttendanceAsync(x.Exam.Id)).GetValueOrDefault(Id)?.Access;
+        if (form)
+        {
+            EditName = View.Student.Name; EditNumber = View.Student.Number; EditEmail = View.Student.Email;
+            EditSubjects = new(View.Student.Subjects.Split(';', StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase);
+            if (IsAdmin) AllSubjects = await Repo.GetAllSubjectsAsync();
+        }
+    }
+
+    private string? Access(Guid exam) => AccessByExam.GetValueOrDefault(exam);
+    private void Show(string t, string m) { ToastTitle = t; Toast = m; }
+
+    private async Task SignOut() { await Repo.SignOutEverywhereAsync(Id, Who); await Reload(false); Show("Signed out", "The student was signed out of every computer."); }
+    private async Task SaveProfile()
+    {
+        try
+        {
+            await Repo.UpdateAccountAsync(Id, EditName, EditEmail, EditNumber);
+            await Repo.SetStudentSubjectsAsync(Id, EditSubjects);
+            await Reload(true); Show("Details saved", "The student's details and subjects were updated.");
+        }
+        catch (ArgumentException ex) { Show("Check the details", ex.Message); }
+    }
+    private async Task ToggleActive() { await Repo.SetActiveAsync(Id, !View!.Student.Active); await Reload(true); Show("Account updated", View!.Student.Active ? "The account is enabled." : "The account is disabled and signed out."); }
+    private async Task ResetPassword()
+    {
+        try { await Repo.ResetAccountPasswordAsync(Id, NewPassword); NewPassword = ""; Show("Password set", "The student signs in with the new password."); }
+        catch (ArgumentException ex) { Show("Password not set", ex.Message); }
+    }
+    private async Task MarkRead() { await Repo.MarkAlertsReadAsync(Events.Where(e => e.Status == "Open").Select(e => e.Id).ToList(), Who); await Reload(false); }
+    private async Task RequestEvidence(Guid id) { await Repo.RequestEvidenceAsync([id], Who); await Reload(false); Show("Requested", "The student's computer uploads it the next time it is online with the app open."); }
+    private async Task DeleteEvidence() { var id = ConfirmDelete!.Value; ConfirmDelete = null; await Repo.DeleteEvidenceAsync([id], Who); await Reload(false); Show("Deleted", "The server copy is deleted; the computer deletes its copy when next online."); }
+    private async Task Mark(Guid exam, string status) { await Repo.MarkAttendanceAsync(exam, [Id], status, Who); await Reload(false); Show("Attendance saved", $"Marked {status.ToLowerInvariant()}."); }
+    private async Task SetAccess(Guid exam, bool give)
+    {
+        var (changed, notPresent) = await Repo.SetAccessAsync(exam, [Id], give, Who);
+        await Reload(false);
+        if (notPresent > 0) Show("Mark the student present first", "Only students marked present can be given test access.");
+        else Show(give ? "Test access given" : "Test access blocked", give ? "The student can start after their checks." : "The student cannot start until access is given again.");
+    }
+    private async Task Unblock(Guid exam) { await Repo.UnblockAccessAsync(exam, Id, Who); await Reload(false); Show("Access unblocked", "The student can continue once the exam has been started for them."); }
+    private async Task Fetch(Guid exam) => Show("Fetch latest", await Repo.RequestFetchAsync(exam, Id, Who));
+    private async Task AllowContinue(Guid attempt) { await Repo.ApproveContinueAsync(attempt, Who); await Reload(false); Show("Allowed to continue", "The student can open the test again."); }
+    private async Task Submit(Guid attempt) { var r = await Repo.SubmitAsync(attempt, automatic: false, by: Who); await Reload(false); Show(r.Ok ? "Test submitted" : "Not submitted", r.Ok ? $"Receipt {r.ReceiptCode}." : r.Error ?? ""); }
+    private async Task Reopen(Guid attempt)
+    {
+        var ok = await Repo.ReopenAsync(attempt, Who, withoutRequest: true);
+        await Reload(false);
+        Show(ok ? "Test reopened" : "Reopen unavailable", ok ? "The student can continue until their end time." : "The test has closed for this student. Set a later end time first.");
+    }
+    private void SetEnd(Guid exam, ChangeEventArgs ev) => EndInput[exam] = ev.Value?.ToString() ?? "";
+    private static string EndValue(ExamRepository.MonitorRow? r) => r is null ? "" : DateTimeOffset.FromUnixTimeMilliseconds(r.DeadlineMs).ToOffset(TimeSpan.FromHours(5)).ToString("HH:mm");
+    private async Task SaveEnd(ExamRow e)
+    {
+        var row = View!.Exams.First(x => x.Exam.Id == e.Id).Row;
+        if (row is null || !EndInput.TryGetValue(e.Id, out var text) || !TimeOnly.TryParse(text, out var t)) { Show("Choose a time", "Pick the new end time first."); return; }
+        var day = DateTimeOffset.FromUnixTimeMilliseconds(row.DeadlineMs).ToOffset(TimeSpan.FromHours(5));
+        var end = new DateTimeOffset(day.Year, day.Month, day.Day, t.Hour, t.Minute, 0, TimeSpan.FromHours(5));
+        if (end.ToUnixTimeMilliseconds() < e.StartsAtMs) end = end.AddDays(1);
+        try { var d = await Repo.SetEndTimeAsync(e.Id, Id, end.ToUnixTimeMilliseconds(), Who); await Reload(false); Show("End time saved", $"This student's test now ends at {Local(d)} and is submitted automatically then."); }
+        catch (ArgumentException ex) { Show("Check the end time", ex.Message); }
+    }
+
+    private static bool Answered(ExamRepository.MarkingItem i) => i.Selected.Count > 0 || ExamRepository.PlainText(i.Text).Length > 0;
+    private static string AnswerText(ExamRepository.MarkingItem i) => i.Selected.Count > 0
+        ? string.Join(", ", i.Options.Where(o => i.Selected.Contains(o.Id)).Select(o => Short(o.Text, 40)))
+        : Short(ExamRepository.PlainText(i.Text), 120) is { Length: > 0 } t ? t : "—";
+    private static string Short(string v, int n) => v.Length <= n ? v : v[..n] + "…";
+    private static string EvidenceState(EvidenceRow e) => e.Status switch
+    {
+        ExamRepository.EvidenceDevice => "On the student's computer",
+        ExamRepository.EvidenceRequested => $"Requested by {e.RequestedBy}, waiting for the computer",
+        ExamRepository.EvidenceUploaded => $"On the server ({e.Bytes / 1024} KB)",
+        ExamRepository.EvidenceDeleteRequested => "Deleted on the server; the computer deletes its copy when online",
+        _ => e.Status,
+    };
+    private static string Local(long ms, bool seconds = false) => DateTimeOffset.FromUnixTimeMilliseconds(ms).ToOffset(TimeSpan.FromHours(5)).ToString(seconds ? "dd MMM HH:mm:ss" : "dd MMM HH:mm") + " PKT";
+    public void Dispose() => timer?.Dispose();
+}

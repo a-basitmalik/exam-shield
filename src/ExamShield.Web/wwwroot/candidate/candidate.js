@@ -1,7 +1,10 @@
 /* ExamShield candidate client.
    Login -> My tests -> test player (header bar, question, bottom navigation bar,
    table of contents, flagging, submission page). Answers autosave to the server
-   and are kept on this device while the connection is down. */
+   and are kept on this device while the connection is down.
+   In the ExamShield Student app the same page also runs offline: each student's tests are
+   kept encrypted on the computer (locked with their password), answers autosave into the
+   app's encrypted store, and everything uploads automatically with the "upload" account. */
 
 const API = '/api/candidate';
 const $app = document.getElementById('app');
@@ -63,6 +66,15 @@ const store = {
   set(k, v) { try { localStorage.setItem('es:' + k, JSON.stringify(v)); return true; } catch { return false; } },
   del(k) { try { localStorage.removeItem('es:' + k); } catch { /* ignore */ } },
 };
+/** Identifies this browser, so signing in again on the same browser is not treated as a second computer. */
+const browserId = (() => {
+  let id = store.get('browserId');
+  if (typeof id !== 'string' || !/^[A-Za-z0-9]{24,64}$/.test(id)) {
+    id = [...crypto.getRandomValues(new Uint8Array(24))].map(b => 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'[b % 62]).join('');
+    store.set('browserId', id);
+  }
+  return id;
+})();
 async function api(method, path, body) {
   const token = await deviceKey;
   const controller = new AbortController();
@@ -70,7 +82,7 @@ async function api(method, path, body) {
   try {
     const res = await fetch(API + path, {
       method, credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
-      headers: { 'content-type': 'application/json', 'X-ExamShield-Client': 'candidate', ...(token ? { 'X-ExamShield-Device': token } : {}) },
+      headers: { 'content-type': 'application/json', 'X-ExamShield-Client': 'candidate', 'X-ExamShield-Browser': browserId, ...(token ? { 'X-ExamShield-Device': token } : {}) },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     let data = null; try { data = await res.json(); } catch { /* empty body */ }
@@ -83,6 +95,337 @@ function asResponses(records) {
     questionId, selected: answer.selected || [], text: answer.text ?? null,
     flagged: !!answer.flagged, clientVersion: answer.version
   }));
+}
+
+/* ------------------------------------------------------------------ offline: encrypted copy on this computer */
+const nativeCaps = desktop ? desktop.postMessage({ operation: 'capabilities' }).then(c => (c && c.vault ? c : null)).catch(() => null) : Promise.resolve(null);
+const vault = {
+  async call(operation, extra) { if (!(await nativeCaps)) return null; return desktop.postMessage({ operation, ...extra }); },
+  get: name => vault.call('vaultGet', { name }).catch(() => null),
+  put: (name, value) => vault.call('vaultPut', { name, value }),
+  del: name => vault.call('vaultDelete', { name }).catch(() => null),
+  list: prefix => vault.call('vaultList', { prefix }).then(x => x || []).catch(() => []),
+};
+const te = new TextEncoder(), td = new TextDecoder();
+function toB64(bytes) { bytes = new Uint8Array(bytes); let s = ''; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(s); }
+const fromB64 = (s) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const hex = (buf) => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+const sha256 = async (data) => hex(await crypto.subtle.digest('SHA-256', typeof data === 'string' ? te.encode(data) : data));
+const session = {
+  get(k) { try { return JSON.parse(sessionStorage.getItem('es:' + k)); } catch { return null; } },
+  set(k, v) { try { sessionStorage.setItem('es:' + k, JSON.stringify(v)); } catch { /* ignore */ } },
+  del(k) { try { sessionStorage.removeItem('es:' + k); } catch { /* ignore */ } },
+};
+let activePlayer = null;            // the test open on screen, so background uploads do not overwrite it
+const goOnlinePage = () => { try { window.webkit.messageHandlers.examshield.postMessage({ goOnline: true }); } catch { /* not in the app */ } };
+
+const Offline = {
+  ITER: 210000,
+  /** The encrypted slot that holds one student's downloaded tests (the name reveals nothing). */
+  slot: async (number) => 'pkg-' + (await sha256('examshield-student:' + String(number).trim().toLowerCase())).slice(0, 40),
+  proofSlot: async (number) => 'proof-' + (await sha256('examshield-proof:' + String(number).trim().toLowerCase())).slice(0, 40),
+  async proof(number) { return (await vault.get(await Offline.proofSlot(number)).catch(() => null))?.proof || null; },
+  approved: null,
+  async derive(password, salt, iterations = Offline.ITER) {
+    const base = await crypto.subtle.importKey('raw', te.encode(password), 'PBKDF2', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, base, { name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
+  },
+  importKey: (raw) => crypto.subtle.importKey('raw', fromB64(raw), 'AES-GCM', true, ['encrypt', 'decrypt']),
+  async seal(key, value) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, te.encode(JSON.stringify(value)));
+    return { iv: toB64(iv), ct: toB64(ct) };
+  },
+  async open(key, box) { return JSON.parse(td.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(box.iv) }, key, fromB64(box.ct)))); },
+  /** After an online sign-in: a key made from this student's password locks their downloaded tests on this computer. */
+  async remember(number, password) {
+    if (!(await nativeCaps) || !globalThis.crypto?.subtle) return;
+    try {
+      const salt = crypto.getRandomValues(new Uint8Array(16));
+      const key = await Offline.derive(password, salt);
+      session.set('pk', { slot: await Offline.slot(number), salt: toB64(salt), key: toB64(await crypto.subtle.exportKey('raw', key)) });
+    } catch { /* offline tests stay unavailable for this login */ }
+  },
+  lastRefresh: 0,
+  /** Downloads the student's latest tests (questions, rules, hashed test code) and stores them encrypted. */
+  async refresh(force = false) {
+    const pk = session.get('pk');
+    if (!pk || !(await nativeCaps) || (!force && Date.now() - Offline.lastRefresh < 60000)) return false;
+    Offline.lastRefresh = Date.now();
+    const r = await api('GET', '/offline-package').catch(() => null);
+    if (!r?.ok || !r.data?.tests) return false;
+    const offsetMs = r.data.generatedMs - Date.now();
+    const box = await Offline.seal(await Offline.importKey(pk.key), { pkg: r.data, offsetMs, savedMs: Date.now() });
+    await vault.put(pk.slot, { v: 1, salt: pk.salt, iter: Offline.ITER, ...box }).catch(() => {});
+    store.set('clockOffset', offsetMs);
+    // The server's per-student upload proof is kept in the device vault (not under the password), so saved work
+    // can upload in the background even when this student is not signed in.
+    if (r.data.uploadProof) await vault.put(await Offline.proofSlot(r.data.number), { number: r.data.number, proof: r.data.uploadProof }).catch(() => {});
+    Offline.approved = !!r.data.approvedComputer;
+    return true;
+  },
+  async available() { return !!(await nativeCaps) && !!globalThis.crypto?.subtle && (await vault.list('pkg-')).length > 0; },
+  async login(number, password) {
+    const slot = await Offline.slot(number);
+    const rec = await vault.get(slot);
+    if (!rec || !rec.ct) return { error: 'This student has not signed in on this computer while it was online, so no tests are saved here. Connect to the internet and log in once.' };
+    const tries = store.get('offTries', {}), mine = tries[slot] || { n: 0, until: 0 };
+    if (mine.until > Date.now()) return { error: 'Too many wrong passwords. Try again in ' + Math.ceil((mine.until - Date.now()) / 60000) + ' minute(s).' };
+    try {
+      const key = await Offline.derive(password, fromB64(rec.salt), rec.iter || Offline.ITER);
+      const data = await Offline.open(key, rec);
+      delete tries[slot]; store.set('offTries', tries);
+      session.set('off', { slot, key: toB64(await crypto.subtle.exportKey('raw', key)) });
+      Offline.cached = { number: data.pkg.number, name: data.pkg.name, pkg: data.pkg, offline: true };
+      return { ok: true };
+    } catch {
+      mine.n++; if (mine.n >= 5) { mine.until = Date.now() + 120000; mine.n = 0; }
+      tries[slot] = mine; store.set('offTries', tries);
+      return { error: 'The username or password is incorrect.' };
+    }
+  },
+  cached: null,
+  /** The student signed in offline in this app session, with their decrypted tests. */
+  async current() {
+    const s = session.get('off');
+    if (!s) return null;
+    if (Offline.cached) return Offline.cached;
+    try {
+      const data = await Offline.open(await Offline.importKey(s.key), await vault.get(s.slot));
+      return (Offline.cached = { number: data.pkg.number, name: data.pkg.name, pkg: data.pkg, offline: true });
+    } catch { return null; }
+  },
+  end() { session.del('off'); session.del('offid'); Offline.cached = null; },
+  /** Server time estimated from the last download; never runs backwards. */
+  now() {
+    const t = Date.now() + store.get('clockOffset', 0), floor = store.get('clockFloor', 0);
+    const v = Math.max(t, floor);
+    if (v - floor > 15000) store.set('clockFloor', v);
+    return v;
+  },
+  /** Saves this page (script and styles inlined) so the app can open it without a connection. */
+  async cacheBundle() {
+    const caps = await nativeCaps;
+    if (!caps || caps.offlinePage) return;
+    const css = document.querySelector('link[rel="stylesheet"][href*="candidate.css"]')?.href;
+    const js = document.querySelector('script[type="module"][src*="candidate.js"]')?.src;
+    if (!css || !js) return;
+    try {
+      const [c, j] = await Promise.all([css, js].map(u => fetch(u, { cache: 'no-store' }).then(r => r.ok ? r.text() : Promise.reject(new Error('fetch')))));
+      const html = '<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">' +
+        '<title>ExamShield · Candidate</title><style>' + c.replace(/<\/style/gi, '<\\/style') + '</style></head><body>' +
+        '<div id="app" aria-live="polite"></div><div id="toasts" class="toasts" role="status" aria-live="polite"></div>' +
+        '<script type="module">' + j.replace(/<\/script/gi, '<\\/script') + '</script></body></html>';
+      const digest = await sha256(html);
+      if (store.get('bundleDigest') === digest && (await vault.list('bundle')).includes('bundle')) return;
+      await vault.put('bundle', html);
+      try {   // camera checks offline: their code (the models are cached by the page's storage after first use)
+        const [pm, hm] = await Promise.all(['/candidate/proctor.js?v=1', '/candidate/vendor/human/human.esm.js?v=336'].map(u => fetch(u, { cache: 'no-store' }).then(r => r.ok ? r.text() : Promise.reject(new Error('fetch')))));
+        await vault.put('mod-proctor', pm); await vault.put('mod-human', hm);
+      } catch { /* next start */ }
+      store.set('bundleDigest', digest);
+    } catch { /* try again on the next start */ }
+  },
+};
+
+/** Every test copy saved on this computer (answers, submission, events), newest format only. */
+async function localRecords() {
+  const out = [];
+  for (const name of await vault.list('attempt-')) {
+    const rec = await localFile('read', name.slice(8))?.catch(() => null);
+    if (rec && rec.format >= 2 && rec.examId && rec.number) out.push(rec);
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------ proctoring recordings kept on this computer */
+const newId = () => (crypto.randomUUID ? crypto.randomUUID() : ([1e7] + -1e3 + -4e3 + -8e3 + -1e11).replace(/[018]/g, c => (c ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> c / 4).toString(16)));
+const Evidence = (() => {
+  // In the Student app: the encrypted vault. In a browser: this browser's private storage.
+  let dbp = null;
+  const idb = () => dbp ||= new Promise((resolve, reject) => {
+    const req = indexedDB.open('examshield-evidence', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('ev');
+    req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error);
+  });
+  const tx = async (mode, fn) => { const db = await idb(); return new Promise((resolve, reject) => { const t = db.transaction('ev', mode); const r = fn(t.objectStore('ev')); t.oncomplete = () => resolve(r?.result); t.onerror = () => reject(t.error); }); };
+  return {
+    async put(rec) { if (await nativeCaps) return vault.put('ev-' + rec.id, rec); return tx('readwrite', s => s.put(rec, rec.id)); },
+    async get(id) { if (await nativeCaps) return vault.get('ev-' + id); return tx('readonly', s => s.get(id)).catch(() => null); },
+    async del(id) { if (await nativeCaps) return vault.del('ev-' + id); return tx('readwrite', s => s.delete(id)).catch(() => null); },
+    async count() { if (await nativeCaps) return (await vault.list('ev-')).length; return 0; },
+  };
+})();
+let proctorModule = null;
+/** The proctoring code and vision models: from the server, or from the encrypted copy when the app is offline. */
+async function loadProctor() {
+  if (proctorModule) return proctorModule;
+  const caps = await nativeCaps;
+  let mod, humanUrl;
+  if (caps?.offlinePage) {
+    const [code, human] = await Promise.all([vault.get('mod-proctor'), vault.get('mod-human')]);
+    if (!code || !human) throw new Error('Camera checks are not saved on this computer yet.');
+    humanUrl = URL.createObjectURL(new Blob([human], { type: 'text/javascript' }));
+    mod = await import(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
+  } else {
+    mod = await import('/candidate/proctor.js?v=1');
+    humanUrl = location.origin + '/candidate/vendor/human/human.esm.js?v=336';
+  }
+  proctorModule = { ...mod, opts: { humanUrl, modelBase: location.origin + '/candidate/vendor/human/models/' } };
+  return proctorModule;
+}
+/** Staff asked for recordings (or asked to delete them): answer while signed in. */
+async function answerEvidenceRequests(requests) {
+  if (!requests) return;
+  for (const id of requests.upload || []) {
+    const rec = await Evidence.get(id).catch(() => null);
+    if (!rec?.data) continue;
+    const r = await api('POST', '/evidence', { id, contentType: rec.contentType, data: rec.data }).catch(() => null);
+    if (r?.ok) await Evidence.put({ ...rec, uploaded: true }).catch(() => {});
+  }
+  const gone = [];
+  for (const id of requests.delete || []) { await Evidence.del(id).catch(() => {}); gone.push(id); }
+  if (gone.length) await api('POST', '/evidence/deleted', { ids: gone }).catch(() => {});
+}
+
+/* ------------------------------------------------------------------ background upload ("upload" account) */
+const Sync = (() => {
+  const state = { online: null, waiting: 0, lastUploadMs: 0, message: '', busy: false };
+  const listeners = new Set();
+  let token = null, tokenUntil = 0, lastReport = 0;
+  const notify = () => listeners.forEach(f => { try { f(state); } catch { /* screen closed */ } });
+  async function post(path, body) {
+    const device = await deviceKey;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const res = await fetch('/api/sync' + path, {
+        method: 'POST', cache: 'no-store', credentials: 'omit', signal: controller.signal,
+        headers: { 'content-type': 'application/json', 'X-ExamShield-Device': device || '', ...(token && path !== '/login' ? { Authorization: 'Bearer ' + token } : {}) },
+        body: JSON.stringify(body),
+      });
+      let data = null; try { data = await res.json(); } catch { /* empty */ }
+      return { ok: res.ok, status: res.status, data };
+    } finally { clearTimeout(timer); }
+  }
+  async function manifestItems(recs) {
+    const items = [];
+    for (const rec of recs) items.push({ number: rec.number, examId: rec.examId, attemptId: rec.serverAttemptId || rec.attemptId,
+      pending: needsUpload(rec) ? Math.max(1, (rec.pending || []).length) : 0, savedAtMs: Date.parse(rec.savedAt) || Date.now(),
+      submitted: !!rec.submittedAtMs, proof: await Offline.proof(rec.number) });
+    return items;
+  }
+  async function signIn(credentials) {
+    const creds = credentials || await desktop.postMessage({ operation: 'syncCredentials' }).catch(() => null);
+    if (!creds?.username) return { error: 'The upload account is not set up in this app.' };
+    const r = await post('/login', { username: creds.username, password: creds.password });
+    if (!r.ok) { token = null; return { error: r.data?.error || 'Could not sign in with the upload account.', status: r.status }; }
+    token = r.data.token; tokenUntil = Date.now() + 11 * 3600_000;
+    return { ok: true };
+  }
+  const needsUpload = (rec) => !rec.final && ((rec.pending || []).length > 0 || (rec.events || []).length > 0 ||
+    (rec.offline && !rec.serverAck) || (rec.submittedAtMs && !rec.submitAck) || (!rec.serverAck && Offline.now() >= rec.deadlineMs));
+
+  async function uploadOne(rec, force) {
+    const live = activePlayer && activePlayer.attemptId === rec.attemptId ? activePlayer : null;
+    if (live && !live.offline) { live.flushNow?.(); return null; }           // the open online test saves itself
+    if (live) rec = live.snapshot();
+    if (!force && rec.rejectedUntil > Date.now()) return null;
+    const answers = rec.answers || {};
+    const sentEvents = (rec.events || []).slice(0, 200);
+    const r = await post('/upload', {
+      number: rec.number, examId: rec.examId, attemptId: rec.serverAttemptId || rec.attemptId, startedAtMs: rec.startedAtMs || 0,
+      submittedAtMs: rec.submittedAtMs || null, offline: !!rec.offline, responses: asResponses(answers), events: sentEvents, identity: rec.identity || null,
+      proof: await Offline.proof(rec.number),
+    });
+    if (r.status === 401) { token = null; throw new Error('signin'); }
+    if (r.status === 422 || (!r.ok && r.data?.message)) {
+      const fail = { lastUpload: { atMs: Date.now(), status: 'rejected', message: r.data?.message || 'The server refused this copy.' }, rejectedUntil: Date.now() + 600000 };
+      if (live) live.uploaded(new Set(), {}, 0, fail); else await localFile('write', rec.attemptId, { ...rec, ...fail });
+      return { rec, ok: false, message: fail.lastUpload.message };
+    }
+    if (!r.ok) throw new Error('upload');
+    const saved = new Set(r.data.saved || []);
+    const versions = Object.fromEntries(Object.entries(answers).map(([q, a]) => [q, a.version]));
+    const final = r.data.status !== 'saved';
+    const ack = { serverAck: true, serverAttemptId: r.data.attemptId, submitAck: final || !rec.submittedAtMs, final, receiptCode: r.data.receiptCode || rec.receiptCode || null,
+      lastUpload: { atMs: Date.now(), status: r.data.status, message: r.data.message }, rejectedUntil: 0 };
+    if (live) live.uploaded(saved, versions, sentEvents.length, ack);
+    else await localFile('write', rec.attemptId, { ...rec, ...ack, pending: (rec.pending || []).filter(q => !saved.has(q)), events: (rec.events || []).slice(sentEvents.length) });
+    state.lastUploadMs = Date.now();
+    return { rec, ok: true, status: r.data.status, message: r.data.message };
+  }
+
+  /** Reports what this computer holds, answers staff "Fetch latest" requests and uploads everything not yet on the server. */
+  async function run({ force = false, credentials = null } = {}) {
+    if (state.busy) return { ok: false, message: 'An upload is already running. Try again in a moment.' };
+    const caps = await nativeCaps;
+    if (!caps) return { ok: false, message: 'Uploading saved work needs the ExamShield Student app on this computer.' };
+    state.busy = true;
+    try {
+      let recs = await localRecords();
+      const waiting = recs.filter(needsUpload);
+      state.waiting = waiting.length;
+      try { await fetch('/api/candidate/me', { cache: 'no-store', credentials: 'same-origin' }); state.online = true; }
+      catch { state.online = false; return { ok: false, offline: true, message: 'No internet connection. Saved work stays encrypted on this computer and uploads automatically when the connection returns.' }; }
+      if (caps.offlinePage && !session.get('off') && !activePlayer) { goOnlinePage(); }
+      const recordings = await Evidence.count().catch(() => 0);
+      if (!force && !waiting.length && !recordings && Date.now() - lastReport < 120000) return { ok: true, message: 'Nothing to upload.' };
+      if (credentials || !token || Date.now() > tokenUntil) {
+        const signed = await signIn(credentials);
+        if (!signed.ok) return { ok: false, message: signed.error };
+      }
+      const items = await manifestItems(recs);
+      let report = await post('/manifest', { items });
+      if (report.status === 401) { const again = await signIn(credentials); if (!again.ok) return { ok: false, message: again.error }; report = await post('/manifest', { items }); }
+      if (!report.ok) return { ok: false, message: report.data?.error || 'The server did not accept the upload. Try again shortly.' };
+      lastReport = Date.now();
+      for (const id of report.data.evidence?.upload || []) {     // recordings staff asked for
+        const rec = await Evidence.get(id).catch(() => null);
+        if (!rec?.data) continue;
+        await post('/evidence', { number: rec.number, proof: await Offline.proof(rec.number), id, contentType: rec.contentType, data: rec.data }).catch(() => null);
+      }
+      for (const id of report.data.evidence?.delete || []) {
+        const rec = await Evidence.get(id).catch(() => null);
+        await Evidence.del(id).catch(() => {});
+        if (rec) await post('/evidence', { number: rec.number, proof: await Offline.proof(rec.number), id, deleted: true }).catch(() => null);
+      }
+      const asked = new Set(report.data.fetch || []);
+      const results = [];
+      for (const rec of recs) {
+        if (!needsUpload(rec) && !asked.has(rec.serverAttemptId || rec.attemptId) && !(force && credentials && rec.pending?.length)) continue;
+        try { const done = await uploadOne(rec, force || asked.has(rec.serverAttemptId || rec.attemptId)); if (done) results.push(done); }
+        catch (e) { if (e.message === 'signin' && (await signIn(credentials)).ok) { const done = await uploadOne(rec, true).catch(() => null); if (done) results.push(done); } }
+      }
+      // Copies the server has fully received are removed after three days.
+      for (const rec of await localRecords()) {
+        if (rec.final && !(rec.pending || []).length && rec.lastUpload?.atMs < Date.now() - 3 * 86400000) await localFile('clear', rec.attemptId)?.catch(() => {});
+      }
+      recs = await localRecords();
+      state.waiting = recs.filter(needsUpload).length;
+      if (results.length) await post('/manifest', { items: await manifestItems(recs) }).catch(() => {});
+      const good = results.filter(x => x.ok), bad = results.filter(x => !x.ok);
+      state.message = !results.length ? 'Everything saved on this computer is on the server.'
+        : bad.length ? 'Uploaded ' + good.length + ' of ' + results.length + ' test copies. ' + bad[0].message
+        : 'Uploaded saved work for ' + good.length + ' test' + (good.length === 1 ? '' : 's') + '.';
+      return { ok: !bad.length, message: state.message, details: results.map(x => x.rec.title + ' · ' + x.rec.number + ': ' + x.message) };
+    } catch {
+      state.online = false;
+      return { ok: false, offline: true, message: 'The connection dropped during the upload. It will retry automatically.' };
+    } finally { state.busy = false; notify(); }
+  }
+  if (desktop) { setTimeout(() => run().catch(() => {}), 4000); setInterval(() => run().catch(() => {}), 20000); }
+  window.addEventListener('online', () => setTimeout(() => run().catch(() => {}), 1500));
+  return { run, state, listen(f) { listeners.add(f); f(state); return () => listeners.delete(f); } };
+})();
+
+/** Typing the upload account on the login screen uploads everything saved on this computer now. */
+async function uploadNow(username, password) {
+  const result = await Sync.run({ force: true, credentials: { username, password } });
+  const close = modal(result.ok ? 'Saved work uploaded' : 'Upload not completed',
+    h('div', {}, h('p', {}, result.message), result.details?.length ? h('ul', { class: 'receipt-questions' }, result.details.map(d => h('li', {}, d))) : null),
+    [h('button', { class: 'btn btn-primary', onclick: () => close() }, 'OK')]);
+  return result;
 }
 
 async function recoverFinalized(attemptId) {
@@ -155,10 +498,16 @@ async function route() {
   if (current && current.destroy) current.destroy();
   current = null;
   $app.innerHTML = '';
+  if (session.get('off')) { await routeOffline(seq); return; }
   const me = await api('GET', '/me').catch(() => null);
   window.__esLive = !!(me && me.ok);
   if (seq !== routeSeq) return;
-  if (!me) { $app.append(h('div', { class: 'login-wrap' }, h('div', { class: 'login' }, h('p', {}, 'Cannot reach the exam server. Check your connection and reload the page.'), h('button', { class: 'btn btn-primary', onclick: () => route() }, 'Try again')))); return; }
+  if (!me) {
+    if (await Offline.available()) { if (seq === routeSeq) current = Login({ offline: true }); return; }
+    $app.append(h('div', { class: 'login-wrap' }, h('div', { class: 'login' }, h('p', {}, 'Cannot reach the exam server. Check your connection and reload the page.'), h('button', { class: 'btn btn-primary', onclick: () => route() }, 'Try again'))));
+    return;
+  }
+  if (me.ok) void Offline.cacheBundle();
   if (me.status === 401) { current = Login(); return; }
   if (!me.ok) { toast('Could not load your session.', 'bad'); current = Login(); return; }
   if (!me.data.identityVerified) { current = CheckIn(me.data); return; }
@@ -167,15 +516,28 @@ async function route() {
   current = m ? await Player(me.data, m[1]) : res ? await ResultPage(me.data, res[1]) : await Dashboard(me.data);
 }
 
+/** Signed in without a connection: the student's encrypted tests on this computer. */
+async function routeOffline(seq) {
+  const me = await Offline.current();
+  if (seq !== routeSeq) return;
+  if (!me) { Offline.end(); route(); return; }
+  window.__esLive = false;
+  if (!session.get('offid')) { current = CheckIn({ ...me, microphoneCheck: { minRms: 0.0012, minActiveMs: 600, windowMs: 8000 } }); return; }
+  const m = location.hash.match(/^#\/test\/([0-9a-f-]{36})$/);
+  current = m ? await OfflinePlayer(me, m[1]) : await OfflineDashboard(me);
+}
+
 /* ------------------------------------------------------------------ login */
-function Login() {
+function Login({ offline = false } = {}) {
   const num = h('input', { class: 'input', id: 'num', autocomplete: 'username', required: true });
   const pin = h('input', { class: 'input', id: 'pin', type: 'password', autocomplete: 'current-password', required: true });
   const err = h('div', { class: 'form-error', role: 'alert' });
   const btn = h('button', { class: 'btn btn-primary', type: 'submit' }, 'Log in');
   const form = h('form', { class: 'login' },
     h('div', { class: 'brand' }, svg('shield'), 'ExamShield'),
-    h('h1', {}, 'Log in to your test'),
+    h('h1', {}, offline ? 'Log in to your test (offline)' : 'Log in to your test'),
+    offline ? h('div', { class: 'banner warn', role: 'status' }, h('div', {}, h('b', {}, 'No internet connection'),
+      h('div', {}, 'Students who have signed in on this computer before can still take their tests. Answers are saved encrypted on this computer and upload automatically when the connection returns.'))) : null,
     h('p', { class: 'lead' }, 'You’ll need a camera and microphone. A live photo of your face and a short voice check are taken before the test.'),
     h('div', { class: 'field' }, h('label', { for: 'num' }, 'Username or candidate number'), num),
     h('div', { class: 'field' }, h('label', { for: 'pin' }, 'Password or PIN'), pin),
@@ -183,12 +545,34 @@ function Login() {
     h('small', {}, 'Staff sign in at ', h('a', { href: '/login' }, 'the staff portal'), '. ', desktop ? '' : h('a', { href: '/download/' }, 'Download the Student app'), desktop ? '' : '.'));
   form.addEventListener('submit', async (e) => {
     e.preventDefault(); err.textContent = ''; btn.disabled = true;
+    const number = num.value.trim(), password = pin.value;
+    const offlineLogin = async () => {
+      btn.textContent = 'Checking…';
+      const res = await Offline.login(number, password);
+      btn.textContent = 'Log in';
+      if (res.ok) { go('#/'); return true; }
+      err.textContent = res.error;
+      return false;
+    };
     try {
-      const r = await api('POST', '/login', { number: num.value, pin: pin.value });
-      if (r.ok) { go('#/'); return; }
-      err.textContent = (r.data && r.data.error) || (r.status === 429 ? 'Too many attempts. Try again in a minute.' : 'Could not log in.');
-    } catch { err.textContent = 'Cannot reach the exam server.'; }
-    btn.disabled = false; pin.value = ''; pin.focus();
+      if (desktop && number.toLowerCase() === 'upload') {          // the upload account: send everything saved on this computer
+        btn.textContent = 'Uploading…';
+        const result = await uploadNow(number, password);
+        btn.textContent = 'Log in';
+        err.textContent = result.ok ? '' : result.message;
+        btn.disabled = false; pin.value = ''; return;
+      }
+      if (offline) { if (await offlineLogin()) return; }
+      else {
+        const r = await api('POST', '/login', { number, pin: password });
+        if (r.ok) { await Offline.remember(number, password); go('#/'); return; }
+        err.textContent = (r.data && r.data.error) || (r.status === 429 ? 'Too many attempts. Try again in a minute.' : 'Could not log in.');
+      }
+    } catch {
+      if (await Offline.available()) { if (await offlineLogin()) return; }
+      else err.textContent = 'Cannot reach the exam server.';
+    }
+    btn.disabled = false; btn.textContent = 'Log in'; pin.value = ''; pin.focus();
   });
   $app.append(h('div', { class: 'login-wrap' }, form));
   setTimeout(() => num.focus(), 30);
@@ -262,6 +646,16 @@ function CheckIn(me) {
           return;
         }
       }
+      {   // one clear, frontal face: its fingerprint is what the camera checks compare against during the test
+        button.disabled = true;
+        status.textContent = 'Checking your photo… (the first time on this computer this can take a minute)';
+        const P = await loadProctor().catch(() => null);
+        const check = P ? await P.analysePhoto(canvas, P.opts).catch(() => null) : null;
+        if (destroyed) return;
+        button.disabled = false; status.textContent = '';
+        if (check && !check.ok) { cardImage = null; status.textContent = check.message; return; }
+        if (check?.ok) session.set('faceRef', check.embedding); else session.del('faceRef');
+      }
       if (!(desktop && /ExamShieldStudent\/1\.[3-9]\b/.test(navigator.userAgent)) && 'FaceDetector' in window) {
         try {   // browsers that ship the Shape Detection API: require exactly one face
           const faces = await new window.FaceDetector({ fastMode: true, maxDetectedFaces: 3 }).detect(canvas);
@@ -331,6 +725,11 @@ function CheckIn(me) {
         if (destroyed) return;
         if (activeMs < minActiveMs) { status.textContent = 'The microphone picked up too little sound. Try again and say a short sentence at your usual pace.'; return; }
         status.textContent = 'Saving your check-in…';
+        if (me.offline) {   // no connection: keep a fingerprint of the photo with the test copy for staff review
+          const bytes = fromB64(cardImage.slice(23));
+          session.set('offid', { sha256: await sha256(bytes), bytes: bytes.length, voicePeak: peak, voiceDurationMs: Math.round(activeMs), atMs: Offline.now() });
+          cardImage = null; go('#/'); return;
+        }
         const result = await api('POST', '/identity', { cardImage, voicePeak: peak, voiceDurationMs: Math.round(activeMs) });
         if (result.ok) { cardImage = null; go('#/'); return; }
         status.textContent = result.data?.error || 'Could not save your check-in. Try again.';
@@ -351,7 +750,27 @@ function CheckIn(me) {
   return { destroy() { destroyed = true; stopMedia(); cardImage = null; } };
 }
 
-async function logout() { window.__esLive = false; await api('POST', '/logout').catch(() => {}); try { window.webkit.messageHandlers.examshield.postMessage({ logout: true }); } catch { /* not in the desktop app */ } if (location.hash && location.hash !== '#') location.hash = ''; else route(); }
+async function logout() {
+  const wasOffline = !!session.get('off');
+  if (!wasOffline) {
+    const open = await api('GET', '/open-tests').catch(() => null);
+    const titles = open?.ok ? open.data.tests || [] : [];
+    if (titles.length) {
+      const sure = await new Promise((resolve) => {
+        const close = modal('Your test will be submitted', h('div', {},
+          h('p', {}, 'You have not submitted ' + titles.join(', ') + '. If you log out now, the test is submitted automatically with the answers saved so far.'),
+          h('p', { class: 'hint' }, 'You can then ask your invigilator for access again from My tests.')),
+          [h('button', { class: 'btn', onclick: () => { close(); resolve(false); } }, 'Stay in the test'),
+           h('button', { class: 'btn btn-primary', onclick: () => { close(); resolve(true); } }, 'Submit and log out')]);
+      });
+      if (!sure) return;
+      try { activePlayer?.flushNow?.(); } catch { /* nothing open */ }
+      await new Promise(r => setTimeout(r, 600));
+    }
+  }
+  return doLogout(wasOffline);
+}
+async function doLogout(wasOffline) { window.__esLive = false; Offline.end(); session.del('pk'); if (!wasOffline) { const r = await api('POST', '/logout').catch(() => null); if (r?.data?.submitted) toast('Your test was submitted because you logged out.', '', 8000); } try { window.webkit.messageHandlers.examshield.postMessage({ logout: true }); } catch { /* not in the desktop app */ } if (location.hash && location.hash !== '#') location.hash = ''; else route(); }
 
 function changePassword() {
   const field = (label, mode) => {
@@ -381,14 +800,17 @@ async function Dashboard(me) {
   let offset = 0, tests = [], tick, poll, cancelWait, disposed = false;
   const banner = store.get('banner', null); store.del('banner');
   const list = h('div', {}, h('div', { class: 'spinner' }));
+  const syncNote = h('div', { class: 'banner warn', role: 'status', hidden: true }, h('div', {}));
+  const offlineNote = h('p', { class: 'hint', hidden: true }, 'Your open and upcoming tests are saved encrypted on this computer, so you can still take them if the connection drops.');
   const top = h('header', { class: 'topbar' },
     h('div', { class: 'who' }, h('span', { class: 'brand' }, svg('shield'), 'ExamShield')),
     h('div', { class: 'title' }, ''),
-    h('div', { class: 'right' }, h('span', { class: 'save-state' }, me.name + ' · ' + me.number), h('button', { class: 'btn', onclick: changePassword }, 'Change password'), h('button', { class: 'btn', onclick: logout }, 'Log out')));
+    h('div', { class: 'right' }, h('span', { class: 'save-state' }, me.name + ' · ' + me.number), h('button', { class: 'btn', onclick: logout }, 'Log out')));
   const page = h('main', { class: 'dash' }, h('div', { class: 'dash-inner' },
     banner ? h('div', { class: 'banner ok', role: 'status' }, svg('check'), h('div', {}, h('b', {}, banner.title), h('div', {}, banner.body))) : null,
-    h('h1', {}, 'My tests'), h('p', { class: 'sub' }, 'Tests you are registered for. A test can be started when it opens.'), list));
+    syncNote, h('h1', {}, 'My tests'), h('p', { class: 'sub' }, 'Tests you are registered for. A test can be started when it opens.'), offlineNote, list));
   $app.append(top, page);
+  const unlisten = Sync.listen(st => { syncNote.hidden = !st.waiting; syncNote.lastChild.textContent = st.waiting + (st.waiting === 1 ? ' test copy saved on this computer is' : ' test copies saved on this computer are') + ' waiting to upload. ' + (st.online === false ? 'They upload automatically when the connection returns.' : 'Uploading automatically…'); });
 
   const now = () => Date.now() + offset;
   const load = async () => {
@@ -398,7 +820,25 @@ async function Dashboard(me) {
     if (r.status === 401 || r.status === 428) { route(); return; }
     if (!r.ok) { toast('Could not load your tests.', 'bad'); return; }
     offset = r.data.serverNowMs - Date.now();
-    tests = r.data.tests; render();
+    const before = new Map(tests.map(t => [t.examId, t]));
+    tests = r.data.tests;
+    for (const t of tests) {
+      const old = before.get(t.examId);
+      if (old && !old.resultsReleased && t.resultsReleased) toast('Your result for ' + t.title + ' is ready.', '', 8000);
+      if (old && old.access !== 'blocked' && t.access === 'blocked') toast('Your invigilator has blocked your access to ' + t.title + '.', 'bad', 8000);
+    }
+    render();
+    if (!disposed && Date.now() - (Dashboard.lastEv || 0) > 30000) {
+      Dashboard.lastEv = Date.now();
+      api('GET', '/evidence/requests').then(x => x?.ok && answerEvidenceRequests(x.data)).catch(() => {});
+      if (desktop) loadProctor().then(P => P.loadDetector(P.opts)).catch(() => {});   // first download, so checks also work offline
+    }
+    void Offline.refresh().then(ok => {
+      if (!ok || disposed) return;
+      offlineNote.textContent = Offline.approved ? 'Your open and upcoming tests are saved encrypted on this computer, so you can still take them if the connection drops.'
+        : 'Tests that are open now are saved encrypted on this computer. Upcoming tests are saved here only once an administrator approves this computer.';
+      offlineNote.hidden = false;
+    }).catch(() => {});
     for (const test of tests) {
       if (test.receiptCode && ['closed', 'submitted'].includes(test.state)) void recoverFinalized(test.attemptId);
     }
@@ -407,7 +847,7 @@ async function Dashboard(me) {
     const begin = async (code) => {
       const r = await api('POST', '/tests/' + t.examId + '/start', { accessCode: code || null, requestAgain: Boolean(code) }).catch(() => null);
       if (!r) return 'Cannot reach the exam server. Try again.';
-      if (r.status === 202 || r.status === 423) { cancelWait?.(); cancelWait = waitForApproval(t, code, r.status === 202); return true; }
+      if (r.status === 202 || r.status === 423) { cancelWait?.(); cancelWait = waitForApproval(t, code, r.status === 202, r.data?.message); return true; }
       if (r.ok) { go('#/test/' + r.data.attemptId); return true; }
       return (r.data && r.data.error) || 'Could not start the test.';
     };
@@ -440,6 +880,7 @@ async function Dashboard(me) {
     if (t.state === 'locked') actions.prepend(h('button', { class: 'btn', onclick: () => start(t) }, 'Check again'));
     if (t.resultsReleased) actions.prepend(h('button', { class: 'btn btn-primary', onclick: () => go('#/result/' + t.attemptId) }, 'View result'));
     if (t.receiptCode) actions.prepend(h('button', { class: 'btn', onclick: () => showReceipt(t.attemptId) }, 'Submission receipt'));
+    if (!t.resultsReleased && t.mcqTotal > 0 && t.mcqScore != null) actions.prepend(h('button', { class: 'btn', onclick: () => go('#/result/' + t.attemptId) }, 'View MCQ result'));
     if (t.state === 'submitted' && !t.resultsReleased) {
       actions.prepend(h('button', { class: 'btn', onclick: async event => {
         const button = event.currentTarget;
@@ -447,7 +888,7 @@ async function Dashboard(me) {
         const result = await api('POST', '/tests/' + t.examId + '/reopen').catch(() => null);
         if (result?.ok) { button.textContent = 'Reopen requested'; toast('Your request was sent to the invigilator.'); }
         else { button.disabled = false; toast(result?.data?.error || 'Could not send the reopen request.', 'bad'); }
-      } }, 'Request to reopen'));
+      } }, 'Request access again'));
     }
     if (t.state === 'upcoming') actions.prepend(h('button', { class: 'btn', disabled: true }, 'Start test'));
     const meta = h('div', { class: 'meta' },
@@ -459,9 +900,16 @@ async function Dashboard(me) {
       : null;
     const result = t.resultsReleased && t.score != null
       ? h('div', { class: 'receipt' }, h('b', {}, 'Result: ' + t.score + ' / ' + t.totalMarks + ' · ' + resultPercent(t.score, t.totalMarks) + '%'))
-      : t.receiptCode ? h('div', { class: 'receipt' }, 'Result awaiting release') : null;
+      : t.receiptCode && t.mcqTotal > 0 && t.mcqScore != null
+        ? h('div', { class: 'receipt' }, h('b', {}, 'Multiple-choice result: ' + t.mcqScore + ' / ' + t.mcqTotal), t.writtenCount > 0 ? ' · written answers are being marked' : '')
+        : t.receiptCode ? h('div', { class: 'receipt' }, 'Result awaiting marking') : null;
+    const accessNote = !['open', 'inprogress', 'locked', 'upcoming'].includes(t.state) || !t.access || t.access === 'given' ? null
+      : h('div', { class: 'receipt', style: t.access === 'blocked' ? 'color:var(--bad)' : '' },
+          t.access === 'blocked' ? 'Your invigilator has blocked your access to this test. Please speak to them.'
+            : t.access === 'not-present' ? 'Your invigilator has not taken your attendance yet.'
+            : 'You are marked present. The test opens when the invigilator presses Start exam.');
     const lockedNote = t.state === 'locked' ? h('div', { class: 'receipt', style: 'color:var(--bad)' }, 'This test is locked because you logged out or opened it somewhere else. Ask the invigilator to let you continue.') : null;
-    return h('article', { class: 'test-card' }, h('div', {}, h('h3', {}, t.title, h('span', { class: 'status ' + t.state }, STATE_LABEL[t.state])), meta, extra, result, lockedNote), actions);
+    return h('article', { class: 'test-card' }, h('div', {}, h('h3', {}, t.title, h('span', { class: 'status ' + t.state }, STATE_LABEL[t.state])), meta, extra, result, accessNote, lockedNote), actions);
   };
   const render = () => {
     list.innerHTML = '';
@@ -476,17 +924,140 @@ async function Dashboard(me) {
   await load();
   if (!disposed && banner?.receiptAttemptId) void showReceipt(banner.receiptAttemptId);
   tick = setInterval(() => tests.forEach((t) => t._upd && t._upd()), 1000);
-  poll = setInterval(load, 20000);
-  return { reload: load, destroy() { disposed = true; clearInterval(tick); clearInterval(poll); cancelWait?.(); } };
+  poll = setInterval(() => { if (!document.querySelector('.modal, .scrim')) load(); }, 6000);   // results and access appear without reopening the app
+  return { reload: load, destroy() { disposed = true; unlisten(); clearInterval(tick); clearInterval(poll); cancelWait?.(); } };
+}
+
+/* ------------------------------------------------------------------ offline: my tests from the encrypted copy */
+async function OfflineDashboard(me) {
+  let disposed = false;
+  const mine = (rec) => String(rec.number).toLowerCase() === String(me.number).toLowerCase();
+  const syncLine = h('div', {});
+  const goOnline = h('button', { class: 'btn btn-primary', hidden: true, onclick: async () => {
+    Offline.end();
+    if ((await nativeCaps)?.offlinePage) goOnlinePage(); else route();
+  } }, 'Go online');
+  const uploadBtn = h('button', { class: 'btn', onclick: async (e) => {
+    const b = e.currentTarget; b.disabled = true; b.textContent = 'Uploading…';
+    const r = await Sync.run({ force: true });
+    b.disabled = false; b.textContent = 'Upload now';
+    toast(r.message, r.ok ? '' : 'bad', 7000);
+    if (!disposed) render();
+  } }, 'Upload now');
+  const list = h('div', {}, h('div', { class: 'spinner' }));
+  const top = h('header', { class: 'topbar offline' },
+    h('div', { class: 'who' }, h('span', { class: 'brand' }, svg('shield'), 'ExamShield')),
+    h('div', { class: 'title' }, 'Offline'),
+    h('div', { class: 'right' }, h('span', { class: 'save-state' }, me.name + ' · ' + me.number), goOnline, uploadBtn, h('button', { class: 'btn', onclick: logout }, 'Log out')));
+  const banner = store.get('banner', null); store.del('banner');
+  $app.append(top, h('main', { class: 'dash' }, h('div', { class: 'dash-inner' },
+    banner ? h('div', { class: 'banner ok', role: 'status' }, svg('check'), h('div', {}, h('b', {}, banner.title), h('div', {}, banner.body))) : null,
+    h('div', { class: 'banner warn', role: 'status' }, h('div', {}, h('b', {}, 'You are working offline'),
+      h('div', {}, 'Your tests were downloaded the last time you signed in online. Answers are saved encrypted on this computer and are uploaded automatically when the connection returns, even after you log out.'), syncLine)),
+    h('h1', {}, 'My tests'), list)));
+  const unlisten = Sync.listen(st => {
+    goOnline.hidden = st.online !== true;
+    syncLine.textContent = st.online ? (st.waiting ? 'Connection restored. Uploading ' + st.waiting + ' saved test cop' + (st.waiting === 1 ? 'y' : 'ies') + '…' : 'Connection restored. All saved work is on the server. Choose “Go online” to continue online.')
+      : st.waiting ? st.waiting + ' test cop' + (st.waiting === 1 ? 'y is' : 'ies are') + ' waiting to upload.' : '';
+  });
+
+  const stateOf = (t, rec, now) => {
+    if (rec?.submittedAtMs) return 'saved';
+    if (['submitted', 'closed', 'missed'].includes(t.state)) return t.state;
+    if (now >= t.deadlineMs) return rec ? 'timeup' : 'closed';
+    if (t.state === 'locked') return 'locked';
+    if (!t.questions) return 'nocopy';
+    if (rec || t.state === 'inprogress') return 'inprogress';
+    if (now < t.startsAtMs) return 'upcoming';
+    return 'open';
+  };
+  const open = async (t, rec) => {
+    if (!rec) {
+      const id = t.attemptId || crypto.randomUUID();
+      const answers = {};
+      for (const x of t.responses || []) answers[x.questionId] = { selected: x.selected, text: x.text, flagged: x.flagged, version: x.clientVersion || x.updatedMs };
+      rec = { format: 2, attemptId: id, examId: t.examId, number: me.number, name: me.name, title: t.title, offline: !t.attemptId, startedAtMs: Offline.now(),
+        deadlineMs: t.deadlineMs, submittedAtMs: null, identity: session.get('offid'), savedAt: new Date().toISOString(), answers, pending: [],
+        events: [{ type: 'offline', detail: (t.attemptId ? 'Continued' : 'Started') + ' this test without a server connection.', atMs: Offline.now() }] };
+      const ok = await localFile('write', id, rec)?.catch(() => false);
+      if (!ok) { toast('Could not save the test on this computer. Ask the invigilator for help.', 'bad', 8000); return; }
+    }
+    go('#/test/' + rec.attemptId);
+  };
+  const start = (t, rec) => {
+    if (t.state === 'inprogress' || rec) { void open(t, rec); return; }
+    const input = h('input', { class: 'input', autocomplete: 'off', 'aria-label': 'Test code' });
+    const err = h('div', { class: 'form-error', role: 'alert' });
+    const ok = h('button', { class: 'btn btn-primary' }, 'Start test');
+    const close = modal('Enter the test code', h('div', {}, h('p', {}, 'The invigilator will give you the code to start ' + t.title + '. Because this computer is offline, the start is recorded and reported to staff when it reconnects.'), input, h('div', { style: 'height:10px' }), err),
+      [h('button', { class: 'btn', onclick: () => close() }, 'Cancel'), ok]);
+    const submit = async () => {
+      ok.disabled = true;
+      if (t.codeHash && await sha256(me.pkg.codeSalt + ':' + input.value.trim().toUpperCase()) === t.codeHash) { close(); await open(t, null); return; }
+      err.textContent = 'That code is not correct. Ask your invigilator for the test code.'; ok.disabled = false; input.select();
+    };
+    ok.addEventListener('click', submit);
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !ok.disabled) submit(); });
+  };
+  const LABEL = { ...STATE_LABEL, saved: 'Submitted on this computer', timeup: 'Time is up', nocopy: 'Not available offline' };
+  async function render() {
+    const recs = (await localRecords()).filter(mine);
+    if (disposed) return;
+    const now = Offline.now();
+    list.innerHTML = '';
+    const cards = me.pkg.tests.map(t => {
+      const rec = recs.find(r => r.examId === t.examId);
+      const state = stateOf(t, rec, now);
+      const when = h('div', { class: 'when' });
+      const actions = h('div', { class: 'actions' }, when);
+      if (state === 'upcoming') when.textContent = 'Opens in ' + fmtLeft(t.startsAtMs - now);
+      else if (['open', 'inprogress'].includes(state)) when.textContent = 'Closes ' + fmtClock(t.deadlineMs) + ' · ' + fmtLeft(t.deadlineMs - now) + ' left';
+      else if (state === 'saved') when.textContent = rec.final ? 'Uploaded' + (rec.receiptCode ? ' · receipt ' + rec.receiptCode : '') : 'Waiting to upload';
+      else if (state === 'timeup') when.textContent = rec.final ? 'Uploaded and submitted' : 'Saved answers upload when online';
+      else when.textContent = 'Closed ' + fmtDay(t.deadlineMs) + ' ' + fmtClock(t.deadlineMs);
+      if (state === 'open') actions.prepend(h('button', { class: 'btn btn-primary', onclick: () => start(t, rec) }, 'Start test'));
+      if (state === 'inprogress') actions.prepend(h('button', { class: 'btn btn-primary', onclick: () => start(t, rec) }, 'Continue test'));
+      if (state === 'upcoming') actions.prepend(h('button', { class: 'btn', disabled: true }, 'Start test'));
+      const note = state === 'locked' ? 'This test is locked. Ask the invigilator to unlock it once the computer is online.'
+        : state === 'nocopy' ? 'This test was not downloaded to this computer. Connect to the internet to take it.'
+        : rec?.lastUpload ? 'Last upload ' + fmtClock(rec.lastUpload.atMs) + ': ' + rec.lastUpload.message : null;
+      return { start: t.startsAtMs, active: ['open', 'inprogress'].includes(state), el: h('article', { class: 'test-card' }, h('div', {},
+        h('h3', {}, t.title, h('span', { class: 'status ' + (state === 'saved' ? 'submitted' : state === 'timeup' ? 'closed' : state === 'nocopy' ? 'upcoming' : state) }, LABEL[state] || state)),
+        h('div', { class: 'meta' }, t.code ? h('span', {}, t.code) : null, h('span', {}, fmtDay(t.startsAtMs) + ', ' + fmtClock(t.startsAtMs) + '–' + fmtClock(t.deadlineMs)),
+          h('span', {}, t.durationMinutes + ' min' + (t.extraMinutes ? ' + ' + t.extraMinutes + ' min extra time' : '')), h('span', {}, t.questionCount + ' questions')),
+        note ? h('div', { class: 'receipt' }, note) : null), actions) };
+    });
+    cards.sort((a, b) => (b.active - a.active) || (a.start - b.start));
+    if (!cards.length) list.append(h('div', { class: 'empty' }, 'No tests were saved on this computer for you.'));
+    else list.append(...cards.map(c => c.el));
+  }
+  await render();
+  const tick = setInterval(() => { if (!document.querySelector('.scrim')) render(); }, 5000);
+  return { destroy() { disposed = true; unlisten(); clearInterval(tick); } };
+}
+
+/** Opens a test from the encrypted copy: the same player, saving to this computer only. */
+async function OfflinePlayer(me, attemptId) {
+  const rec = await localFile('read', attemptId)?.catch(() => null);
+  const test = rec && me.pkg.tests.find(t => t.examId === rec.examId);
+  if (!rec || !test?.questions || String(rec.number).toLowerCase() !== String(me.number).toLowerCase()) { toast('That test is not saved on this computer.', 'bad'); go('#/'); return {}; }
+  if (rec.submittedAtMs) { toast('You already submitted this test on this computer.'); go('#/'); return {}; }
+  if (Offline.now() >= rec.deadlineMs) { toast('Time is up for this test. Your saved answers upload when the computer is online.', 'bad', 8000); go('#/'); return {}; }
+  const view = {
+    attemptId, examId: test.examId, code: test.code || '', title: test.title, instructions: test.instructions, candidateNumber: me.number, candidateName: me.name,
+    status: 'inprogress', startsAtMs: test.startsAtMs, deadlineMs: rec.deadlineMs, serverNowMs: Offline.now(), allowFlagging: test.allowFlagging,
+    allowBackNavigation: test.allowBackNavigation, requireFullscreen: test.requireFullscreen, blockClipboard: test.blockClipboard, questions: test.questions, responses: [],
+  };
+  return Player(me, attemptId, { view, record: rec });
 }
 
 /* ------------------------------------------------------------------ locked test: wait for approval */
-function waitForApproval(t, code, newStart) {
+function waitForApproval(t, code, newStart, message) {
   const status = h('p', { class: 'hint' }, 'Checking every few seconds…');
+  const lead = h('p', {}, message || (newStart ? 'Your request for ' + t.title + ' was sent. Wait for the invigilator. The test opens after approval.' :
+      t.title + ' is locked. Ask the invigilator to let you continue. Your saved answers are safe, and the time keeps running.'));
   const box = h('div', { class: 'lock', role: 'alertdialog', 'aria-modal': 'true' }, h('div', { class: 'box' },
-    h('span', { html: ICONS.shield }), h('h2', {}, 'Waiting for the invigilator'),
-    h('p', {}, newStart ? 'Your request for ' + t.title + ' was sent. Wait for the invigilator. The test opens after approval.' :
-      t.title + ' is locked. Ask the invigilator to let you continue. Your saved answers are safe, and the time keeps running.'),
+    h('span', { html: ICONS.shield }), h('h2', {}, 'Waiting for the invigilator'), lead,
     status, h('button', { class: 'btn', onclick: () => stop() }, 'Back to My tests')));
   document.body.append(box);
   let stopped = false, checking = false;
@@ -499,7 +1070,7 @@ function waitForApproval(t, code, newStart) {
     if (r?.status === 200) { stop(); go('#/test/' + r.data.attemptId); }
     else if (r && ![202, 423].includes(r.status)) { status.textContent = r.data?.rejected ? 'Start request declined. ' + r.data.error : r.data?.error || 'The test can no longer be continued.'; clearInterval(poll); }
     else if (!r) status.textContent = 'Connection lost. Retrying…';
-    else status.textContent = 'Waiting for approval…';
+    else { if (r.data?.message) lead.textContent = r.data.message; status.textContent = 'The test opens by itself as soon as the invigilator lets you in.'; }
   }, 3000);
   const stop = () => { stopped = true; clearInterval(poll); box.remove(); };
   return stop;
@@ -528,14 +1099,25 @@ async function ResultPage(me, attemptId) {
   $app.append(top, h('main', { class: 'dash' }, inner));
   if (!r || !r.ok) { inner.append(h('div', { class: 'empty' }, 'The result for this test is not available yet.')); return {}; }
   const R = r.data;
-  const pct = resultPercent(R.score, R.total);
+  let refresh = null;
+  if (!R.released) {   // written answers are still being marked: show the full result as soon as the examiner submits the marks
+    refresh = setInterval(async () => {
+      const again = await api('GET', '/attempts/' + attemptId + '/result').catch(() => null);
+      if (again?.ok && again.data.released) { clearInterval(refresh); toast('Your full result is ready.', '', 6000); route(); }
+    }, 8000);
+  }
+  const pct = resultPercent(R.score, R.released ? R.total : R.mcqTotal);
   inner.append(
     h('h1', {}, R.title),
     h('p', { class: 'sub' }, R.code + (R.submittedMs ? ' · submitted ' + fmtDay(R.submittedMs) + ' ' + fmtClock(R.submittedMs) : '') + (R.receiptCode ? ' · receipt ' + R.receiptCode : '')),
-    h('div', { class: 'result-total' }, h('div', {}, h('span', {}, 'Your score'), h('b', {}, String(R.score) + ' / ' + R.total)), h('div', { class: 'result-bar', 'aria-hidden': 'true' }, h('i', { style: 'width:' + pct + '%' })), h('span', { class: 'pct', 'aria-label': 'Percentage' }, pct + '%')),
+    R.released ? null : h('div', { class: 'banner warn', role: 'status' }, h('div', {}, h('b', {}, 'Multiple-choice result'), h('div', {}, 'Your written answers are being marked. This page updates by itself when the full result is ready.'))),
+    h('div', { class: 'result-total' }, h('div', {}, h('span', {}, R.released ? 'Your score' : 'Multiple-choice score'), h('b', {}, String(R.score) + ' / ' + (R.released ? R.total : R.mcqTotal))), h('div', { class: 'result-bar', 'aria-hidden': 'true' }, h('i', { style: 'width:' + pct + '%' })), h('span', { class: 'pct', 'aria-label': 'Percentage' }, pct + '%')),
     h('h2', {}, 'Question-by-question marks'),
     ...R.items.map((it) => {
       const full = it.awarded >= it.marks, none = it.awarded <= 0;
+      if (it.pending) return h('section', { class: 'result-item' },
+        h('div', { class: 'ri-head' }, h('h3', {}, 'Question ' + it.number), h('span', { class: 'ri-score part' }, 'Being marked · ' + it.marks + ' marks')),
+        h('p', { class: 'stem' }, it.stem), h('div', { class: 'ri-row' }, h('span', {}, 'Your answer'), h('div', {}, it.yourAnswer || h('i', { class: 'hint' }, 'No answer'))));
       return h('section', { class: 'result-item' },
         h('div', { class: 'ri-head' }, h('h3', {}, 'Question ' + it.number), h('span', { class: 'ri-score ' + (full ? 'full' : none ? 'none' : 'part') }, it.awarded + ' / ' + it.marks)),
         h('p', { class: 'stem' }, it.stem),
@@ -551,15 +1133,15 @@ async function ResultPage(me, attemptId) {
             : h('div', { class: 'ri-row' }, h('span', {}, 'Your answer'), h('div', {}, it.yourAnswer || h('i', { class: 'hint' }, 'No answer'))),
         it.comment ? h('div', { class: 'ri-row' }, h('span', {}, 'Overall comment'), h('div', {}, it.comment)) : null);
     }));
-  return {};
+  return { destroy() { if (refresh) clearInterval(refresh); } };
 }
 
 /* ------------------------------------------------------------------ test player */
-async function Player(me, attemptId) {
+async function Player(me, attemptId, off = null) {
   $app.append(h('div', { class: 'spinner' }));
-  const r = await api('GET', '/attempts/' + attemptId).catch(() => null);
+  const r = off ? { ok: true, status: 200, data: off.view } : await api('GET', '/attempts/' + attemptId).catch(() => null);
   $app.innerHTML = '';
-  if (r && r.status === 423) { toast('This test is locked. Ask the invigilator to let you continue.', 'bad', 8000); go('#/'); return {}; }
+  if (r && r.status === 423) { toast(r.data?.blocked ? r.data.error : 'This test is locked. Ask the invigilator to let you continue.', 'bad', 10000); go('#/'); return {}; }
   if (!r || !r.ok) { toast('That test could not be opened.', 'bad'); go('#/'); return {}; }
   const V = r.data;
   if (V.status !== 'inprogress') { go('#/'); return {}; }
@@ -597,7 +1179,15 @@ async function Player(me, attemptId) {
     resp[qid] = answer;
     dirty.add(qid);
   });
-  let inflight = false, online = navigator.onLine, retryMs = 2000, saveTimer = null, finished = false, expired = false;
+  // Offline: the encrypted copy on this computer is the source of truth until it uploads.
+  const offEvents = off ? [...(off.record.events || [])] : [];
+  let submittedAtMs = off?.record.submittedAtMs || null, recordAck = off ? { ...off.record } : {};
+  const startedAtMs = off?.record.startedAtMs || V.startsAtMs, identity = off?.record.identity || null;
+  if (off) {
+    Object.entries(off.record.answers || {}).forEach(([qid, a]) => { if (questionIds.has(qid)) resp[qid] = a; });
+    (off.record.pending || []).forEach(id => { if (questionIds.has(id)) dirty.add(id); });
+  }
+  let inflight = false, online = off ? false : navigator.onLine, retryMs = 2000, saveTimer = null, finished = false, expired = false;
   let msgs = [], unread = 0, lastMsgMs = store.get('msg:' + attemptId, 0), events = [];
   const warned = new Set();
   const internalClip = { text: '' };
@@ -719,12 +1309,16 @@ async function Player(me, attemptId) {
   // a cheaper nav refresh while typing
   let navT; const renderNavLight = () => { clearTimeout(navT); navT = setTimeout(renderNav, 250); };
   let diskReady = false, storageOK = true, backupQueue = Promise.resolve();
+  const snapshotNow = () => ({
+    ...recordAck, format: 2, attemptId, examId: V.examId, number: V.candidateNumber, name: V.candidateName, title: V.title, offline: !!off?.record.offline,
+    startedAtMs, deadlineMs: deadline, submittedAtMs, identity, savedAt: new Date().toISOString(), answers: { ...resp }, pending: [...dirty], events: [...offEvents],
+  });
   function persist() {
     const out = {};
     dirty.forEach(id => { out[id] = resp[id]; });
-    storageOK = store.set(QKEY, out);
+    storageOK = off ? true : store.set(QKEY, out);
     if (desktop) {
-      const snapshot = { format: 1, attemptId, savedAt: new Date().toISOString(), answers: { ...resp }, pending: [...dirty] };
+      const snapshot = snapshotNow();
       backupQueue = backupQueue.then(async () => {
         diskReady = await localFile('write', attemptId, snapshot).catch(() => false);
         setSaveState();
@@ -735,11 +1329,16 @@ async function Player(me, attemptId) {
     const state = !online ? 'offline' : dirty.size || inflight ? 'saving' : 'saved';
     conn.className = 'conn ' + (state === 'saved' ? '' : state);
     top.classList.toggle('offline', !online);
-    const local = diskReady ? 'JSON copy on this Mac' : storageOK ? 'Device copy' : 'Local copy unavailable';
+    const local = diskReady ? 'Encrypted copy on this computer' : storageOK ? 'Device copy' : 'Local copy unavailable';
+    if (off) {
+      saveState.textContent = (diskReady ? 'Saved on this computer (encrypted)' : 'Saving on this computer…') + (dirty.size ? ' · uploads when online' : ' · uploaded');
+      return;
+    }
     saveState.textContent = state === 'offline' ? 'Offline · ' + local
-      : state === 'saving' ? local + ' · syncing…' : 'Saved to server' + (diskReady ? ' · JSON copy on this Mac' : '');
+      : state === 'saving' ? local + ' · syncing…' : 'Saved to server' + (diskReady ? ' · encrypted copy on this computer' : '');
   }
   async function flush() {
+    if (off) { setSaveState(); return; }                        // offline: the background upload sends the encrypted copy
     if (inflight || !dirty.size || finished) { setSaveState(); return; }
     inflight = true; setSaveState();
     const batch = asResponses(Object.fromEntries([...dirty].slice(0, 80).map(id => [id, resp[id]])));
@@ -751,7 +1350,7 @@ async function Player(me, attemptId) {
         persist(); online = true; retryMs = 2000;
         if (dirty.size) setTimeout(flush, 200);
       } else if (res.status === 409) { await recoverFinalized(attemptId); closedByServer(res.data && res.data.error); }
-      else if (res.status === 423) { lockedByServer(); }
+      else if (res.status === 423) { lockedByServer(res.data); }
       else if (res.status === 401) { toast('You were logged out. Log in again to continue; your answers are kept on this device.', 'bad', 8000); route(); }
       else throw new Error('save failed');
     } catch {
@@ -892,11 +1491,11 @@ async function Player(me, attemptId) {
       e.stopPropagation(); if (pop) { closePop(); return; }
       pop = h('div', { class: 'pop snaps', style: 'left:' + snapBtn.offsetLeft + 'px' }, h('div', { class: 'spinner', style: 'margin:10px auto' }));
       tb.append(pop);
-      const res = await api('GET', '/attempts/' + attemptId + '/snapshots/' + q.id).catch(() => null);
+      const res = off ? null : await api('GET', '/attempts/' + attemptId + '/snapshots/' + q.id).catch(() => null);
       if (!pop) return;
       pop.innerHTML = '';
       const list = res && res.ok ? res.data : [];
-      pop.append(h('p', { class: 'hint', style: 'margin:0 0 6px' }, 'A backup of this answer is kept every 15 minutes. Choose one to restore it.'));
+      pop.append(h('p', { class: 'hint', style: 'margin:0 0 6px' }, off ? 'Backup snapshots are kept on the server, so they are not available offline. Your answer is saved on this computer.' : 'A backup of this answer is kept every 15 minutes. Choose one to restore it.'));
       if (!list.length) pop.append(h('p', { class: 'hint' }, 'No snapshots yet.'));
       list.forEach((s) => {
         const b = h('button', { type: 'button' }, fmtClock(s.atMs) + ' · ' + wordCount(plain(s.text)) + ' words', h('small', {}, plain(s.text).slice(0, 80) || '(empty)'));
@@ -951,7 +1550,7 @@ async function Player(me, attemptId) {
     let lastSnap = a.text || '';
     const snapTimer = setInterval(() => {
       const t = sanitize(area.innerHTML);
-      if (t !== lastSnap && plain(t)) { lastSnap = t; api('POST', '/attempts/' + attemptId + '/snapshots', { questionId: q.id, text: t }).catch(() => {}); }
+      if (!off && t !== lastSnap && plain(t)) { lastSnap = t; api('POST', '/attempts/' + attemptId + '/snapshots', { questionId: q.id, text: t }).catch(() => {}); }
     }, 15 * 60 * 1000);
     if (current) current._editorCleanup = () => { clearInterval(snapTimer); document.removeEventListener('click', closePop); };
     ed.append(tb, area, h('div', { class: 'ed-foot' }, words, h('span', {}, 'Answers save automatically')));
@@ -1004,6 +1603,16 @@ async function Player(me, attemptId) {
     go2.addEventListener('click', async () => {
       go2.disabled = true; go2.textContent = 'Submitting…';
       clearTimeout(saveTimer);
+      if (off) {     // no connection: the submission is saved here and sent by the background upload
+        submittedAtMs = Offline.now();
+        offEvents.push(...events.splice(0, events.length));
+        persist();
+        await backupQueue;
+        close();
+        done({ title: 'Your answers are saved for submission', body: V.title + ' · submitted on this computer at ' + fmtClock(submittedAtMs) + '. They upload to the server automatically as soon as the computer is online.' });
+        void Sync.run().catch(() => {});
+        return;
+      }
       while (inflight && !expired && !finished) await new Promise(resolve => setTimeout(resolve, 100));
       await flush();
       if (expired || finished) { close(); return; }
@@ -1017,18 +1626,23 @@ async function Player(me, attemptId) {
 
   function done(banner) {
     finished = true;
-    if (!dirty.size) {
+    if (!dirty.size && !off) {
       store.del(QKEY);
       void backupQueue.then(() => localFile('clear', attemptId)?.catch(() => {}));
     }
-    if (banner) store.set('banner', { ...banner, receiptAttemptId: attemptId });
+    if (banner) store.set('banner', { ...banner, receiptAttemptId: off ? null : attemptId });
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     go('#/');
   }
   function leave() { flush(); if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); finished = true; go('#/'); }
-  function lockedByServer() {
+  function lockedByServer(info) {
     if (finished) return;
     finished = true;
+    if (info?.blocked) {   // the invigilator blocked access: answers are saved; back to My tests
+      persist(); toast(info.error || 'Your invigilator has blocked your access to this test.', 'bad', 10000);
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      go('#/'); return;
+    }
     lockScreen('Your test is locked', 'You logged out or opened this test somewhere else. Your saved answers are safe. Ask the invigilator to let you continue.', 'Go to My tests', () => go('#/'));
   }
   function closedByServer(reason) {
@@ -1065,16 +1679,23 @@ async function Player(me, attemptId) {
       nav.hidden = true;
       main.inert = true;
       flush();
-      lockScreen('Time is up', 'The test has closed. The server will submit your saved answers automatically.', 'Go to My tests', () => go('#/'));
+      if (off) { offEvents.push(...events.splice(0, events.length)); persist(); void backupQueue.then(() => Sync.run()).catch(() => {}); }
+      lockScreen('Time is up', off ? 'The test has closed. Your answers are saved on this computer and are submitted as soon as it connects to the server.'
+        : 'The test has closed. The server will submit your saved answers automatically.', 'Go to My tests', () => go('#/'));
     }
   }, 250);
 
   async function heartbeat() {
+    if (off) {   // offline: security events stay in the encrypted copy and upload with the answers
+      if (events.length && !finished) { offEvents.push(...events.splice(0, events.length)); persist(); }
+      return;
+    }
     const sending = events.splice(0, events.length);
     const res = await api('POST', '/attempts/' + attemptId + '/heartbeat', { events: sending, sinceMs: lastMsgMs }).catch(() => null);
-    if (res && res.status === 423) { lockedByServer(); return; }
+    if (res && res.status === 423) { lockedByServer(res.data); return; }
     if (!res || !res.ok) { if (res && res.status === 401) route(); else { events.unshift(...sending); online = false; setSaveState(); } return; }
     if (!online) { online = true; events.push({ type: 'online', detail: 'Connection restored.', atMs: Date.now() + offset }); flush(); }
+    if (res.data.evidence) void answerEvidenceRequests(res.data.evidence);
     offset = res.data.serverNowMs - Date.now();
     if (res.data.deadlineMs !== deadline) {
       if (res.data.deadlineMs > deadline) toast('Your time has been extended. The test now closes at ' + fmtClock(res.data.deadlineMs) + '.', '', 8000);
@@ -1160,9 +1781,32 @@ async function Player(me, attemptId) {
   };
   window.addEventListener('examshield-assessment-interrupted', onAssessmentInterruption);
 
-  /* ---- microphone: sustained noise or speech during the test is reported to the invigilator ---- */
+  /* ---- on-device proctoring: camera and microphone checks; photos and voice clips stay on this computer ---- */
   let micStop = () => {};
+  const onProctorAlert = async (a) => {
+    let extra = {};
+    if (a.evidence?.data) {
+      const id = newId();
+      const saved = await Evidence.put({ id, kind: a.evidence.kind, contentType: a.evidence.contentType, data: a.evidence.data, reason: a.type,
+        atMs: Date.now() + offset, examId: V.examId, attemptId, number: me.number, title: V.title }).then(() => true).catch(() => false);
+      if (saved) extra = { evidenceId: id, evidenceKind: a.evidence.kind, evidenceBytes: a.evidence.bytes, evidenceType: a.evidence.contentType };
+    }
+    events.push({ type: a.type, detail: a.detail, atMs: Date.now() + offset, ...extra });
+    const warn = { 'proctor-person': 'Only you should be in view of the camera.', 'proctor-phone': 'Put mobile phones away during the test.',
+      'proctor-voice': 'Please keep quiet during the test.', 'proctor-face-changed': 'Only the registered student may sit this test.', 'proctor-gaze': 'Keep your eyes on your own screen.' }[a.type];
+    if (warn) toast(warn + ' The invigilator has been notified.', 'warn', 5000);
+  };
   (async () => {
+    try {
+      const P = await loadProctor();
+      if (finished) return;
+      micStop = await P.startProctor({ opts: P.opts, reference: session.get('faceRef'), onAlert: onProctorAlert, isFinished: () => finished });
+      if (finished) micStop();
+      return;
+    } catch { /* camera checks unavailable here: fall back to the simple noise check below */ }
+    legacyMic();
+  })();
+  async function legacyMic() {
     if (!navigator.mediaDevices?.getUserMedia) return;
     let stream;
     try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false } }); }
@@ -1191,10 +1835,23 @@ async function Player(me, attemptId) {
     stream.getAudioTracks()[0]?.addEventListener('ended', () => { log('mic-unavailable', 'The microphone stopped during the test.'); });
     micStop = () => { clearInterval(timer); stream.getTracks().forEach((t) => t.stop()); ctx.close().catch(() => {}); micStop = () => {}; };
     if (finished) micStop();
-  })();
+  }
 
+  activePlayer = {
+    attemptId, offline: !!off,
+    flushNow: () => flush(),
+    snapshot: () => { offEvents.push(...events.splice(0, events.length)); return snapshotNow(); },
+    /** The background upload delivered this copy: forget what the server now has. */
+    uploaded(saved, versions, eventCount, ack) {
+      saved.forEach(id => { if (resp[id] && resp[id].version === versions[id]) dirty.delete(id); });
+      offEvents.splice(0, eventCount);
+      recordAck = { ...recordAck, ...ack };
+      persist(); setSaveState();
+    },
+  };
   const self = {
     destroy() {
+      if (activePlayer?.attemptId === attemptId) { if (off && !finished) persist(); activePlayer = null; }
       micStop(); clearInterval(tick); clearInterval(hb); clearTimeout(saveTimer);
       if (self._editorCleanup) self._editorCleanup();
       document.removeEventListener('fullscreenchange', onFs); document.removeEventListener('visibilitychange', onVis);

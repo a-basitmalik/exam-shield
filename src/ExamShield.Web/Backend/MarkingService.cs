@@ -100,12 +100,15 @@ public sealed partial class ExamRepository
     }
 
     // ================================================================== candidate result
-    public sealed record ResultItem(int Number, string Type, string Stem, int Marks, double Awarded, string YourAnswer, string? Comment, IReadOnlyList<AnnotatedLine>? Lines = null);
-    public sealed record CandidateResult(string Code, string Title, double Score, int Total, long? SubmittedMs, string? ReceiptCode, IReadOnlyList<ResultItem> Items);
+    public sealed record ResultItem(int Number, string Type, string Stem, int Marks, double Awarded, string YourAnswer, string? Comment, IReadOnlyList<AnnotatedLine>? Lines = null, bool Pending = false);
+    public sealed record CandidateResult(string Code, string Title, double Score, int Total, long? SubmittedMs, string? ReceiptCode, IReadOnlyList<ResultItem> Items,
+        bool Released = true, double McqScore = 0, int McqTotal = 0);
 
     public Task<CandidateResult?> GetCandidateResultAsync(Guid candidateId, Guid attemptId) => Read(async db =>
     {
-        var a = await db.Attempts.FirstOrDefaultAsync(x => x.Id == attemptId && x.CandidateId == candidateId && x.ResultsReleased);
+        // Multiple-choice marks are shown as soon as the test is submitted; written answers once the examiner submits the marks.
+        var a = await db.Attempts.FirstOrDefaultAsync(x => x.Id == attemptId && x.CandidateId == candidateId &&
+            (x.ResultsReleased || x.Status == (int)AttemptStatus.Submitted || x.Status == (int)AttemptStatus.AutoSubmitted));
         if (a is null) return null;
         var exam = await db.Exams.FirstAsync(e => e.Id == a.ExamId);
         var qs = await (from eq in db.ExamQuestions join q in db.Questions on eq.QuestionId equals q.Id
@@ -121,9 +124,13 @@ public sealed partial class ExamRepository
                 ? string.Join(", ", opts.Where(o => sel.Contains(o.Id)).Select(o => o.Text))
                 : PlainText(r?.Text);
             var isChoice = type is QuestionType.SingleChoice or QuestionType.MultipleChoice or QuestionType.TrueFalse;
-            return new ResultItem(i + 1, type.ToString(), q.Stem, q.Marks, r?.Awarded ?? 0, yours, r?.MarkerNote, isChoice ? null : AnnotatedLines(r));
+            var pending = !a.ResultsReleased && !isChoice;
+            return new ResultItem(i + 1, type.ToString(), q.Stem, q.Marks, pending ? 0 : r?.Awarded ?? 0, yours, pending ? null : r?.MarkerNote,
+                isChoice || pending ? null : AnnotatedLines(r), pending);
         }).ToList();
-        return new CandidateResult(exam.Code, exam.Title, a.Score ?? 0, qs.Sum(q => q.Marks), a.SubmittedMs, a.ReceiptCode, items);
+        var mcq = items.Where(x => x.Type is "SingleChoice" or "MultipleChoice" or "TrueFalse").ToList();
+        return new CandidateResult(exam.Code, exam.Title, a.ResultsReleased ? a.Score ?? 0 : mcq.Sum(x => x.Awarded), qs.Sum(q => q.Marks), a.SubmittedMs, a.ReceiptCode, items,
+            a.ResultsReleased, mcq.Sum(x => x.Awarded), mcq.Sum(x => x.Marks));
     });
 
     /// Adds imported questions to the bank and, optionally, to the end of a test.

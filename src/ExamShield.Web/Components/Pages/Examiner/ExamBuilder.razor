@@ -1,4 +1,5 @@
 @page "/examiner/builder"
+@page "/admin/exams/new"
 @inject IQuestionBankService Bank
 @inject ExamShield.Web.Backend.SubjectScope Scope
 @inject NavigationManager Navigation
@@ -188,7 +189,7 @@
             await Repo.PublishExamAsync(exam, Questions.Where(q => Draft.QuestionIds.Contains(q.Id)).Select(q => q.Id).ToArray(),
                 Draft.CandidateIds.ToArray(),
                 Draft.AllowFlagging, Draft.AllowNavigation, Draft.RequireFullscreen, Draft.BlockClipboard, Draft.RequireApp, null);
-            Navigation.NavigateTo("/examiner/schedule?published=1");
+            Navigation.NavigateTo(Navigation.Uri.Contains("/admin/", StringComparison.OrdinalIgnoreCase) ? "/admin/live?published=1" : "/examiner/schedule?published=1");
         }
         catch (ArgumentException ex) { Error = ex.Message; }
         finally { Publishing = false; }

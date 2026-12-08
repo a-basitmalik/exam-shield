@@ -1,0 +1,218 @@
+@page "/admin/groups/{Id:guid}"
+@page "/invigilator/groups/{Id:guid}"
+@using ExamShield.Web.Backend
+@implements IDisposable
+@inject ExamRepository Repo
+@inject DemoStore Store
+@inject NavigationManager Nav
+
+<PageTitle>@(Group?.Name ?? "Group") · Class grid · ExamShield</PageTitle>
+@if (Denied)
+{
+    <GlassCard><div class="empty-state"><h3>This group is not assigned to you</h3><p>Ask an administrator to add you as an invigilator of this group.</p></div></GlassCard>
+    return;
+}
+<PageHeader Section="@(IsAdmin ? "Student groups" : "My groups")" Title="@(Group?.Name ?? "Group")" Description="Every student's computer, sign-in and test at a glance. Click a student for their full details, camera and microphone. Updates every few seconds.">
+    <Actions>
+        <select aria-label="Test" value="@ExamId" @onchange="ChangeExam">
+            <option value="">No test selected</option>
+            @foreach (var e in Exams) { <option value="@e.Id">@e.Code · @e.Title · @Local(e.StartsAtMs)</option> }
+        </select>
+        <a class="glass-button" href="@($"{Base}/groups")">All groups</a>
+    </Actions>
+</PageHeader>
+
+@{ var now = Repo.NowMs; var exam = Exams.FirstOrDefault(e => e.Id == ExamId); }
+<div class="stat-grid compact-stats">
+    <StatTile Icon="users" Value="@Tiles.Count.ToString()" Label="Students" />
+    <StatTile Icon="check" Value="@Tiles.Count(t => t.Online).ToString()" Label="Logged in" Tone="ready" />
+    @if (exam is not null)
+    {
+        <StatTile Icon="users" Value="@Tiles.Count(t => t.Attendance == ExamRepository.Present).ToString()" Label="Present" Tone="ready" />
+        <StatTile Icon="time" Value="@Tiles.Count(t => t.Exam?.State == "Working").ToString()" Label="Working" Tone="ready" />
+        <StatTile Icon="check" Value="@Tiles.Count(t => t.Exam?.State is "Submitted" or "Auto-submitted").ToString()" Label="Submitted" />
+    }
+    <StatTile Icon="warning" Value="@Tiles.Sum(t => Critical.GetValueOrDefault(t.CandidateId)).ToString()" Label="Critical alerts" Tone="critical" />
+</div>
+
+@if (exam is not null)
+{
+    <div class="board-bar glass-card">
+        <div><span class="eyebrow">Test</span><strong>@exam.Code · @exam.Title</strong></div>
+        <div><span class="eyebrow">Window</span><strong>@Local(exam.StartsAtMs) – @Local(ExamRepository.DeadlineMs(exam, 0))</strong></div>
+        <div><span class="eyebrow">Test code</span><strong>@(exam.AccessCode ?? exam.Code)</strong></div>
+        <div><span class="eyebrow">Attendance</span><strong>@(exam.RequireAttendance ? "Required to start" : "Not required")</strong></div>
+        <div class="inline-actions">
+            <GlassButton OnClick="() => MarkAll(ExamRepository.Present)">Mark everyone present</GlassButton>
+            <GlassButton OnClick="() => MarkAll(ExamRepository.Absent)">Mark the rest absent</GlassButton>
+            <GlassButton Variant="primary" OnClick="StartForGroup">Start exam for this group</GlassButton>
+        </div>
+    </div>
+    <div class="filter-row board-filters" role="group" aria-label="Show students">
+        @foreach (var f in Filters)
+        {
+            <button type="button" class="chip @(Filter == f ? "on" : null)" @onclick="() => Filter = f">@f (@Count(f))</button>
+        }
+    </div>
+}
+
+@if (Alerts.Count > 0)
+{
+    <GlassCard Title="Critical alerts" Eyebrow="@($"{Alerts.Count} unread")" Class="alert-card">
+        <div class="notification-list">
+            @foreach (var a in Alerts.Take(8))
+            {
+                <div><span class="activity-mark tone-critical"></span>
+                    <span><strong>@NameOf(a.CandidateId) · @a.Type</strong><small>@a.Summary</small></span>
+                    <time>@Local(a.AtMs, true)</time>
+                    <a class="link-button" href="@($"{Base}/students/{a.CandidateId}")">Open</a></div>
+            }
+        </div>
+        <div class="inline-actions"><GlassButton OnClick="MarkAlertsRead">Mark all as read</GlassButton></div>
+    </GlassCard>
+}
+
+<div class="class-grid">
+    @foreach (var t in Shown)
+    {
+        var crit = Critical.GetValueOrDefault(t.CandidateId);
+        <a class="student-tile @(crit > 0 ? "critical" : t.Online ? "online" : "offline")" href="@($"{Base}/students/{t.CandidateId}")">
+            <div class="tile-head">
+                <span class="dot @(t.Online ? "on" : "off")" aria-hidden="true"></span>
+                <strong>@t.Number</strong>
+                @if (crit > 0) { <span class="crit-badge" title="Unread critical alerts">⚠ @crit</span> }
+            </div>
+            <div class="tile-name">@t.Name</div>
+            <div class="tile-line">@(t.Online ? $"Logged in · {t.DeviceLabel}" : t.LastSeenMs > 0 ? $"Logged out · seen {Ago(now - t.LastSeenMs)}" : "Never logged in")</div>
+            <div class="tile-line muted">@(t.Computer is null ? "No ExamShield computer yet" : $"{t.Computer} · {t.Platform} · app {t.AppVersion}")</div>
+            @if (exam is not null)
+            {
+                @if (!t.Assigned) { <div class="tile-state muted">Not sitting this test</div> }
+                else
+                {
+                    <div class="tile-state"><StatusBadge Tone="@Tone(t.Exam!.State)">@t.Exam.State</StatusBadge>
+                        <span>@t.Exam.Answered/@t.Exam.Total answered</span></div>
+                    <div class="tile-line">Ends @Local(t.Exam.DeadlineMs)@(t.Exam.ExtraMinutes != 0 ? $" ({t.Exam.ExtraMinutes:+#;-#} min)" : "")@(t.Pending > 0 ? $" · {t.Pending} not uploaded" : "")</div>
+                    <div class="tile-attendance" @onclick:preventDefault @onclick:stopPropagation>
+                        <span>@(t.Attendance ?? "Attendance not taken")</span>
+                        <button type="button" class="att-btn @(t.Attendance == ExamRepository.Present ? "on" : null)" title="Mark present" @onclick="() => Mark(t.CandidateId, ExamRepository.Present)">P</button>
+                        <button type="button" class="att-btn absent @(t.Attendance == ExamRepository.Absent ? "on" : null)" title="Mark absent" @onclick="() => Mark(t.CandidateId, ExamRepository.Absent)">A</button>
+                    </div>
+                    <div class="tile-access" @onclick:preventDefault @onclick:stopPropagation>
+                        <span class="@(t.Access == ExamRepository.AccessGiven ? "ok" : t.Access == ExamRepository.AccessBlocked ? "bad" : null)">@AccessText(t.Access)</span>
+                        @if (t.Access == ExamRepository.AccessBlocked) { <button type="button" class="mini-btn" @onclick="() => Unblock(t.CandidateId)">Unblock access</button> }
+                        else { <button type="button" class="mini-btn danger" @onclick="() => SetAccess(t.CandidateId, false)">Block access</button> }
+                    </div>
+                }
+            }
+        </a>
+    }
+    @if (Tiles.Count == 0) { <GlassCard><div class="empty-state"><h3>No students in this group</h3><p>An administrator can add students under Student groups.</p></div></GlassCard> }
+</div>
+<ToastHost Title="@ToastTitle" Message="@Toast" Tone="@ToastTone" OnDismiss="() => Toast = null" />
+
+@code {
+    [Parameter] public Guid Id { get; set; }
+    private bool IsAdmin => Nav.Uri.Contains("/admin/", StringComparison.OrdinalIgnoreCase);
+    private string Base => IsAdmin ? "/admin" : "/invigilator";
+    private bool Denied;
+    private ExamRepository.GroupSummary? Group;
+    private List<ExamRow> Exams = [];
+    private Guid? ExamId;
+    private List<ExamRepository.StudentTile> Tiles = [];
+    private Dictionary<Guid, int> Critical = [];
+    private List<EventRow> Alerts = [];
+    private HashSet<Guid> SeenAlerts = [];
+    private string? Toast;
+    private string ToastTitle = "", ToastTone = "neutral";
+    private System.Threading.Timer? timer;
+    private string Who => Store.CurrentUser?.DisplayName ?? "Invigilator";
+    private static readonly string[] Filters = ["All students", "Present", "Absent", "Attendance not taken", "Access given", "Access not given"];
+    private string Filter = "All students";
+    private bool Match(ExamRepository.StudentTile t, string f) => f switch
+    {
+        "Present" => t.Attendance == ExamRepository.Present,
+        "Absent" => t.Attendance == ExamRepository.Absent,
+        "Attendance not taken" => t.Assigned && t.Attendance is null,
+        "Access given" => t.Access == ExamRepository.AccessGiven,
+        "Access not given" => t.Assigned && t.Access != ExamRepository.AccessGiven,
+        _ => true,
+    };
+    private IEnumerable<ExamRepository.StudentTile> Shown => ExamId is null ? Tiles : Tiles.Where(t => Match(t, Filter));
+    private int Count(string f) => Tiles.Count(t => Match(t, f));
+    private static string AccessText(string? a) => a switch { ExamRepository.AccessGiven => "Access given", ExamRepository.AccessBlocked => "Access blocked", _ => "Waiting for Start exam" };
+    private async Task Unblock(Guid candidate)
+    {
+        if (ExamId is not Guid exam) return;
+        await Repo.UnblockAccessAsync(exam, candidate, Who); await Reload();
+        ToastTitle = "Access unblocked"; ToastTone = "neutral"; Toast = "The student can continue once the exam has been started for them.";
+    }
+    private async Task SetAccess(Guid candidate, bool give)
+    {
+        if (ExamId is not Guid exam) return;
+        var (changed, notPresent) = await Repo.SetAccessAsync(exam, [candidate], give, Who);
+        await Reload();
+        if (notPresent > 0) { ToastTitle = "Mark the student present first"; ToastTone = "neutral"; Toast = "Only students marked present can be given test access."; }
+        else if (changed > 0) { ToastTitle = give ? "Test access given" : "Test access blocked"; ToastTone = "neutral"; Toast = give ? "The student can now start the test after their checks." : "The student cannot start the test until you give access again."; }
+    }
+    private async Task StartForGroup()
+    {
+        if (ExamId is not Guid exam) return;
+        var members = Tiles.Select(t => t.CandidateId).ToList();
+        var (given, notPresent) = await Repo.StartExamForPresentAsync(exam, Who, members);
+        await Reload();
+        ToastTitle = "Exam started"; ToastTone = "neutral";
+        Toast = $"{given} present student(s) can now start; anyone already waiting enters the test automatically." + (notPresent > 0 ? $" {notPresent} student(s) are not marked present and cannot start." : "");
+    }
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (!IsAdmin && (Store.CurrentUser is null || !await Repo.IsGroupInvigilatorAsync(Store.CurrentUser.Id, Id))) { Denied = true; return; }
+        Group = (await Repo.GetGroupsAsync()).FirstOrDefault(g => g.Id == Id);
+        Exams = await Repo.GetGroupExamsAsync(Id);
+        var now = Repo.NowMs;
+        ExamId = Exams.FirstOrDefault(e => now >= e.StartsAtMs - 3_600_000 && now < ExamRepository.DeadlineMs(e, 0))?.Id ?? Exams.FirstOrDefault()?.Id;
+        await Reload(first: true);
+        timer = new System.Threading.Timer(_ => InvokeAsync(async () => { await Reload(); StateHasChanged(); }), null, 4000, 4000);
+    }
+
+    private async Task Reload(bool first = false)
+    {
+        if (Group is null) return;
+        Tiles = await Repo.GetGroupBoardAsync(Id, ExamId);
+        var alerts = await Repo.GetCriticalAlertsAsync(Tiles.Select(t => t.CandidateId).ToList());
+        Critical = alerts.GroupBy(a => a.CandidateId!.Value).ToDictionary(g => g.Key, g => g.Count());
+        var fresh = alerts.Where(a => !SeenAlerts.Contains(a.Id)).ToList();
+        if (!first && fresh.Count > 0) { ToastTitle = "Critical alert"; ToastTone = "danger"; Toast = $"{NameOf(fresh[0].CandidateId)}: {fresh[0].Type}"; }
+        foreach (var a in alerts) SeenAlerts.Add(a.Id);
+        Alerts = alerts;
+    }
+
+    private string NameOf(Guid? id) => Tiles.FirstOrDefault(t => t.CandidateId == id) is { } t ? $"{t.Number} {t.Name}" : "Student";
+    private async Task ChangeExam(ChangeEventArgs e) { ExamId = Guid.TryParse(e.Value?.ToString(), out var g) ? g : null; await Reload(); }
+    private async Task Mark(Guid candidate, string status)
+    {
+        if (ExamId is not Guid exam) return;
+        var current = Tiles.FirstOrDefault(t => t.CandidateId == candidate)?.Attendance;
+        await Repo.MarkAttendanceAsync(exam, [candidate], current == status ? null : status, Who);
+        await Reload();
+    }
+    private async Task MarkAll(string status)
+    {
+        if (ExamId is not Guid exam) return;
+        var ids = Tiles.Where(t => t.Assigned && (status == ExamRepository.Present || t.Attendance is null)).Select(t => t.CandidateId).ToList();
+        var n = await Repo.MarkAttendanceAsync(exam, ids, status, Who);
+        await Reload();
+        ToastTitle = "Attendance saved"; ToastTone = "neutral"; Toast = $"{n} student(s) marked {status.ToLowerInvariant()}.";
+    }
+    private async Task MarkAlertsRead()
+    {
+        await Repo.MarkAlertsReadAsync(Alerts.Select(a => a.Id).ToList(), Who);
+        await Reload();
+    }
+
+    private static string Local(long ms, bool seconds = false) => DateTimeOffset.FromUnixTimeMilliseconds(ms).ToOffset(TimeSpan.FromHours(5)).ToString(seconds ? "dd MMM HH:mm:ss" : "dd MMM HH:mm");
+    private static string Ago(long ms) => ms < 60_000 ? "just now" : ms < 3_600_000 ? $"{ms / 60_000} min ago" : ms < 86_400_000 ? $"{ms / 3_600_000} h ago" : $"{ms / 86_400_000} d ago";
+    private static string Tone(string s) => s switch { "Working" => "ready", "Offline" or "Locked" => "critical", "Not started" or "Absent" => "neutral", _ => "attention" };
+    public void Dispose() => timer?.Dispose();
+}

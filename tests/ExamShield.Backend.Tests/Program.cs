@@ -63,6 +63,15 @@ internal sealed class BackendTestSuite
         await Run("links four real heartbeat clients to seats and enforces capacity", WorkstationSeating);
         await Run("deduplicates a question set when the same document is imported twice", RepeatImport);
         await Run("creates an Excel workbook with typed credential fields", AccountWorkbook);
+        await Run("the offline package gives the app tests without answer keys, upcoming ones only on approved computers", OfflinePackage);
+        await Run("a test taken offline is created and submitted on upload; forged or moved proofs are refused", OfflineAttemptUpload);
+        await Run("uploads keep the newest answers and keep late work separately", OfflineUploadMerges);
+        await Run("fetch latest is only possible with un-uploaded data and is cleared by the upload", FetchLatest);
+        await Run("one student is signed in on one computer at a time; logging out submits the test", SingleSession);
+        await Run("attendance and Start exam let only present students in; blocking stops the test", AttendanceGate);
+        await Run("a test splits into groups and invigilators see only their group", GroupsAndScope);
+        await Run("MCQ marks show at once and one student's marks can be submitted on their own", PerStudentRelease);
+        await Run("the end time can be moved earlier or later for one student", EndTime);
         Console.WriteLine();
         Console.WriteLine($"Backend tests: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -469,7 +478,10 @@ internal sealed class BackendTestSuite
         var (cand, attempt, v) = await Started(repo);
         await repo.SaveResponsesAsync(cand, attempt, AllCorrect(v));
         await repo.SubmitAsync(attempt, false, cand);
-        Assert(await repo.GetCandidateResultAsync(cand, attempt) is null, "hidden before release");
+        var early = await repo.GetCandidateResultAsync(cand, attempt);
+        Assert(early is { Released: false } && early.Items.Any(i => i.Pending) && early.McqTotal > 0, "MCQ result shown straight after submit, written answers pending");
+        var earlyJson = System.Text.Json.JsonSerializer.Serialize(early, ExamRepository.Json);
+        Assert(!earlyJson.Contains("correctAnswer") && !earlyJson.Contains("explanation"), "no answer key before release");
         await repo.SetMarkAsync(attempt, v.Questions[10].Id, 3, "Good example", [new ExamRepository.Annotation(0, "wrong", "Check this"), new ExamRepository.Annotation(999, "correct", "")]);
         await repo.SetMarkAsync(attempt, v.Questions[11].Id, 7, null);
         await repo.ReleaseResultsAsync(Ds);
@@ -665,5 +677,196 @@ internal sealed class BackendTestSuite
         var worksheet = reader.ReadToEnd();
         Assert(worksheet.Contains("0012") && worksheet.Contains("inlineStr") && !worksheet.Contains("<f>"), "numbers and labels are literal text");
         return Task.CompletedTask;
+    }
+
+    private const string DeviceToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    private static async Task<(ExamRepository Repo, ManualTime Time, string Proof)> SyncReady(bool approve = false)
+    {
+        var (repo, time) = await Fresh();
+        await repo.InitializeSyncAccountAsync();
+        var device = await repo.RegisterWorkstationAsync(DeviceToken, "PC-01", "macOS", "1.4");
+        if (approve)
+        {
+            var hall = await repo.CreateHallAsync("Offline Lab", "Block", 1);
+            Assert(await repo.LinkWorkstationAsync((await repo.GetSeatPlansAsync(hall, null))[0].Id, device, "Admin"), "computer approved");
+        }
+        var package = (await repo.GetOfflinePackageAsync(await LoginId(repo, "024"), DeviceToken))!;
+        return (repo, time, package.UploadProof);
+    }
+
+    private async Task OfflinePackage()
+    {
+        var (repo, time) = await Fresh();
+        await repo.InitializeSyncAccountAsync();
+        Assert(await repo.VerifySyncAccountAsync("upload", "upload1234"), "upload account signs in");
+        Assert(!await repo.VerifySyncAccountAsync("upload", "wrong"), "wrong upload password refused");
+        var cand = await LoginId(repo, "024");
+        Assert(await repo.GetOfflinePackageAsync(cand, DeviceToken) is null, "unknown computer gets nothing");
+        var device = await repo.RegisterWorkstationAsync(DeviceToken, "PC-01", "macOS", "1.4");
+        var package = (await repo.GetOfflinePackageAsync(cand, DeviceToken))!;
+        var ds = package.Tests.Single(t => t.ExamId == Ds);
+        Assert(ds.Questions is { Count: 12 }, "the open DS test is included");
+        Assert(ds.CodeHash == ExamRepository.OfflineCodeHash(package.CodeSalt, "ds-mid-26"), "code hash matches, case-insensitive");
+        Assert(package.Tests.Single(t => t.ExamId == Alg).Questions is null && !package.ApprovedComputer, "an unapproved computer gets no upcoming questions");
+        var json = System.Text.Json.JsonSerializer.Serialize(package);
+        Assert(!json.Contains("IsCorrect", StringComparison.OrdinalIgnoreCase) && !json.Contains("Accepted", StringComparison.OrdinalIgnoreCase), "no answer keys");
+        var hall = await repo.CreateHallAsync("Offline Lab", "Block", 1);
+        await repo.LinkWorkstationAsync((await repo.GetSeatPlansAsync(hall, null))[0].Id, device, "Admin");
+        var approved = (await repo.GetOfflinePackageAsync(cand, DeviceToken))!;
+        Assert(approved.ApprovedComputer && approved.Tests.Single(t => t.ExamId == Alg).Questions is { Count: 4 }, "an approved computer gets upcoming tests");
+        Assert(approved.UploadProof == package.UploadProof && approved.UploadProof.Length == 64, "stable proof for this student on this computer");
+        var other = (await repo.GetOfflinePackageAsync(await LoginId(repo, "025"), DeviceToken))!;
+        Assert(other.UploadProof != package.UploadProof, "each student has their own proof");
+        time.Advance(TimeSpan.FromDays(30));
+        var later = (await repo.GetOfflinePackageAsync(cand, DeviceToken))!;
+        Assert(later.Tests.All(t => t.Questions is null && t.CodeHash is null), "closed tests carry no questions");
+    }
+
+    private async Task OfflineAttemptUpload()
+    {
+        var (repo, time, proof) = await SyncReady();
+        var cand = await LoginId(repo, "024");
+        var questions = (await repo.GetOfflinePackageAsync(cand, DeviceToken))!.Tests.Single(t => t.ExamId == Ds).Questions!;
+        var mcq = questions.First(q => q.Options.Count > 0);
+        var localId = Guid.NewGuid();
+        var started = repo.NowMs;
+        time.Advance(TimeSpan.FromMinutes(10));
+        var input = new ExamRepository.ResponseInput(mcq.Id, [mcq.Options[0].Id], null, true, repo.NowMs);
+        var forged = await repo.UploadOfflineAsync(DeviceToken, new("024", Ds, localId, started, repo.NowMs, true, [input], [], null, new string('0', 64)));
+        Assert(!forged.Ok && (await repo.GetMonitorAsync(Ds)).Single(r => r.CandidateId == cand).AttemptId is null, "an upload without the student's proof is refused");
+        var stolen = await repo.UploadOfflineAsync(DeviceToken, new("025", Ds, localId, started, repo.NowMs, true, [input], [], null, proof));
+        Assert(!stolen.Ok, "one student's proof cannot upload for another student");
+        var result = await repo.UploadOfflineAsync(DeviceToken, new("024", Ds, localId, started, repo.NowMs, true, [input],
+            [new("focus-lost", "Left the window", repo.NowMs)], new(new string('a', 64), 1000, 0.2, 900, started), proof));
+        Assert(result is { Ok: true, Status: "submitted" } && result.AttemptId == localId, result.Message);
+        Assert(result.ReceiptCode is { Length: 10 }, "receipt issued");
+        var row = (await repo.GetMonitorAsync(Ds)).Single(r => r.CandidateId == cand);
+        Assert(row.State == "Submitted" && row.Answered == 1, "attempt submitted with the offline answer");
+        var events = await repo.GetEventsAsync(Ds, cand);
+        Assert(events.Any(e => e.Type == "Started offline") && events.Any(e => e.Type == "Submitted offline") && events.Any(e => e.Summary.Contains("recorded offline")), "offline events recorded");
+        var again = await repo.UploadOfflineAsync(DeviceToken, new("024", Ds, localId, started, repo.NowMs, true, [input], [], null, proof));
+        Assert(again is { Ok: true, Status: "current" }, "repeat upload is idempotent: " + again.Status);
+        var otherDevice = new string('f', 64);
+        await repo.RegisterWorkstationAsync(otherDevice, "PC-02", "macOS", "1.4");
+        var moved = await repo.UploadOfflineAsync(otherDevice, new("024", Ds, localId, started, null, true, [input], [], null, proof));
+        Assert(!moved.Ok, "a proof only works on the computer it was issued to");
+    }
+
+    private async Task OfflineUploadMerges()
+    {
+        var (repo, _, proof) = await SyncReady();
+        var (cand, attempt, view) = await Started(repo);
+        var essay = view.Questions.First(q => q.Type == "Essay");
+        await repo.SaveResponsesAsync(cand, attempt, [Write(essay, "online", 50)]);
+        var older = await repo.UploadOfflineAsync(DeviceToken, new("024", Ds, attempt, 0, null, false, [Write(essay, "stale", 40)], [], null, proof));
+        Assert(older is { Ok: true, Status: "saved" }, older.Message);
+        Assert((await repo.GetAttemptAsync(cand, attempt))!.Responses.Single(r => r.QuestionId == essay.Id).Text == "online", "older offline edit ignored");
+        await repo.UploadOfflineAsync(DeviceToken, new("024", Ds, attempt, 0, null, false, [Write(essay, "offline newer", 60)], [], null, proof));
+        Assert((await repo.GetAttemptAsync(cand, attempt))!.Responses.Single(r => r.QuestionId == essay.Id).Text == "offline newer", "newer offline edit applied");
+        await repo.SubmitAsync(attempt, automatic: false, candidateId: cand);
+        var late = await repo.UploadOfflineAsync(DeviceToken, new("024", Ds, attempt, 0, null, false, [Write(essay, "after submit", 70)], [], null, proof));
+        Assert(late is { Ok: true, Status: "recovered" }, late.Status);
+        Assert((await repo.GetRecoveryLinksAsync(Ds)).GetValueOrDefault(attempt) is { Count: 1 }, "late copy kept for review");
+        Assert((await repo.GetMonitorAsync(Ds)).Single(r => r.CandidateId == cand).State == "Submitted", "official submission untouched");
+    }
+
+    private async Task SingleSession()
+    {
+        var (repo, time) = await Fresh();
+        var cand = await LoginId(repo, "024");
+        Assert(await repo.ClaimSessionAsync(cand, "s1", null, "browseraaaaaaaaaaaaa", "1.1.1.1") is null, "first computer signs in");
+        Assert(await repo.ClaimSessionAsync(cand, "s2", null, "browserbbbbbbbbbbbbb", "2.2.2.2") is not null, "second computer refused while the first is active");
+        Assert(await repo.ClaimSessionAsync(cand, "s3", null, "browseraaaaaaaaaaaaa", "1.1.1.1") is null, "the same browser may sign in again");
+        time.Advance(TimeSpan.FromMinutes(4));
+        Assert(await repo.ClaimSessionAsync(cand, "s4", null, "browserbbbbbbbbbbbbb", "2.2.2.2") is null, "an idle session can be replaced");
+        var (attempt, _) = await repo.StartAsync(cand, Ds, "DS-MID-26", "s4");
+        Assert(attempt is not null, "test started");
+        Assert(await repo.SubmitOnLogoutAsync(cand, "s4") == 1, "logging out submits the open test");
+        Assert((await repo.GetMonitorAsync(Ds)).Single(r => r.CandidateId == cand).State.Contains("ubmit"), "monitor shows it submitted");
+    }
+
+    private async Task AttendanceGate()
+    {
+        var (repo, _) = await Fresh();
+        await repo.SetAttendanceRequiredAsync(Ds, true);
+        var a = await LoginId(repo, "024"); var b = await LoginId(repo, "025");
+        Assert((await repo.StartAsync(a, Ds, "WRONG")).Error?.StartsWith(ExamRepository.PendingPrefix) != true, "the code is still checked first");
+        Assert((await repo.StartAsync(a, Ds, "DS-MID-26")).Error?.StartsWith(ExamRepository.PendingPrefix) == true, "not present: waits");
+        await repo.MarkAttendanceAsync(Ds, [a], ExamRepository.Present, "Inv");
+        await repo.MarkAttendanceAsync(Ds, [b], ExamRepository.Absent, "Inv");
+        Assert((await repo.StartAsync(a, Ds, "DS-MID-26")).Error?.StartsWith(ExamRepository.PendingPrefix) == true, "present but Start exam not pressed: waits");
+        var (given, notPresent) = await repo.StartExamForPresentAsync(Ds, "Inv");
+        Assert(given >= 1 && notPresent >= 1, $"start exam gives present students access (given {given}, not present {notPresent})");
+        var (attempt, error) = await repo.StartAsync(a, Ds, "DS-MID-26", "s1");
+        Assert(attempt is not null, error ?? "present student starts without a per-student approval");
+        Assert((await repo.StartAsync(b, Ds, "DS-MID-26")).AttemptId is null, "absent student stays out");
+        await repo.SetAccessAsync(Ds, [a], false, "Inv");
+        Assert((await repo.CheckSessionAsync(a, attempt!.Value, "s1"))?.StartsWith("BLOCKED") == true, "blocked mid-test");
+        await repo.UnblockAccessAsync(Ds, a, "Inv");
+        Assert(await repo.CheckSessionAsync(a, attempt.Value, "s1") is null, "unblocked continues");
+    }
+
+    private async Task GroupsAndScope()
+    {
+        var (repo, _) = await Fresh();
+        var n = await repo.SplitExamIntoGroupsAsync(Ds, 2, "Admin");
+        var groups = (await repo.GetGroupsAsync()).Where(g => g.ExamId == Ds).ToList();
+        Assert(n == 2 && groups.Count == 2, "two groups made");
+        Assert(groups[0].MemberIds.Intersect(groups[1].MemberIds).Count() == 0, "no student in two groups of one test");
+        var staff = (await repo.GetInvigilatorsAsync()).First(x => x.Role == Role.Invigilator).Id;
+        await repo.SaveGroupAsync(groups[0].Id, groups[0].Name, groups[0].MemberIds, [staff], "Admin", Ds);
+        var (whole, inGroups) = await repo.GetInvigilatorScopeAsync(staff);
+        Assert(!whole.Contains(Ds) && inGroups.TryGetValue(Ds, out var set) && set.SetEquals(groups[0].MemberIds), "invigilator sees their group only");
+        Assert(await repo.CanSeeStudentAsync(staff, groups[0].MemberIds[0]) && !await repo.CanSeeStudentAsync(staff, groups[1].MemberIds[0]), "student pages follow the group");
+    }
+
+    private async Task PerStudentRelease()
+    {
+        var (repo, _) = await Fresh();
+        var (cand, attempt, v) = await Started(repo);
+        await repo.SaveResponsesAsync(cand, attempt, AllCorrect(v));
+        await repo.SubmitAsync(attempt, false, cand);
+        var early = (await repo.GetCandidateResultAsync(cand, attempt))!;
+        Assert(!early.Released && early.McqScore > 0, "MCQ score is ready on submit");
+        Assert(await repo.ReleaseAttemptAsync(attempt) is not null, "cannot release before written answers are marked");
+        await repo.SetMarkAsync(attempt, v.Questions[10].Id, 3, null);
+        await repo.SetMarkAsync(attempt, v.Questions[11].Id, 7, null);
+        Assert(await repo.ReleaseAttemptAsync(attempt) is null, "released for this student");
+        Assert((await repo.GetCandidateResultAsync(cand, attempt))!.Released, "student sees the full result");
+    }
+
+    private async Task EndTime()
+    {
+        var (repo, _) = await Fresh();
+        var (cand, _, _) = await Started(repo);
+        var exam = (await repo.GetTestsAsync(cand)).Single(t => t.ExamId == Ds);
+        var later = await repo.SetEndTimeAsync(Ds, cand, exam.DeadlineMs + 10 * 60_000, "Inv");
+        var earlier = await repo.SetEndTimeAsync(Ds, cand, exam.DeadlineMs - 10 * 60_000, "Inv");
+        Assert(later > earlier && later - earlier >= 19 * 60_000, "end time moves both ways");
+    }
+
+    private async Task FetchLatest()
+    {
+        var (repo, _, proof) = await SyncReady();
+        var (cand, attempt, view) = await Started(repo);
+        var none = await repo.RequestFetchAsync(Ds, cand, "Admin");
+        Assert(none.StartsWith("There is no", StringComparison.Ordinal), "nothing to fetch without un-uploaded data");
+        await repo.ReportManifestAsync(DeviceToken, [new("024", Ds, attempt, 3, repo.NowMs, false, "bad")]);
+        Assert(!(await repo.GetSyncStatusAsync(Ds)).ContainsKey(cand), "a report without the student's proof is ignored");
+        var fetch = await repo.ReportManifestAsync(DeviceToken, [new("024", Ds, attempt, 3, repo.NowMs, false, proof)]);
+        Assert(fetch is { Count: 0 }, "no request yet");
+        var status = (await repo.GetSyncStatusAsync(Ds))[cand];
+        Assert(status.Pending == 3 && status.Device == "PC-01", "pending answers reported");
+        var message = await repo.RequestFetchAsync(Ds, cand, "Admin");
+        Assert(message.Contains("PC-01"), message);
+        fetch = await repo.ReportManifestAsync(DeviceToken, [new("024", Ds, attempt, 3, repo.NowMs, false, proof)]);
+        Assert(fetch is [var asked] && asked == attempt, "computer receives the fetch request");
+        var essay = view.Questions.First(q => q.Type == "Essay");
+        await repo.UploadOfflineAsync(DeviceToken, new("024", Ds, attempt, 0, null, false, [Write(essay, "from the computer", 90)], [], null, proof));
+        status = (await repo.GetSyncStatusAsync(Ds))[cand];
+        Assert(status is { Pending: 0, FetchRequestedMs: null, LastUploadMs: not null }, "upload clears the request");
+        fetch = await repo.ReportManifestAsync(DeviceToken, []);
+        Assert(fetch is { Count: 0 }, "nothing left to fetch");
     }
 }

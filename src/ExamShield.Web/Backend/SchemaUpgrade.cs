@@ -22,6 +22,16 @@ public static class SchemaUpgrade
         ("Exams", "ClosedAtMs", "INTEGER NULL"),
         ("Candidates", "SecurityStamp", "TEXT NOT NULL DEFAULT ''"),
         ("IdentityChecks", "Photo", "BLOB NULL"),
+        ("Candidates", "ActiveSessionId", "TEXT NULL"),
+        ("Candidates", "ActiveDevice", "TEXT NULL"),
+        ("Candidates", "ActiveDeviceLabel", "TEXT NOT NULL DEFAULT ''"),
+        ("Candidates", "ActiveSeenMs", "INTEGER NOT NULL DEFAULT 0"),
+        ("Exams", "RequireAttendance", "INTEGER NOT NULL DEFAULT 1"),
+        ("Groups", "ExamId", "TEXT NULL"),
+        ("Exams", "AccessOpenedMs", "INTEGER NULL"),
+        ("Attendance", "Access", "TEXT NULL"),
+        ("Attendance", "AccessBy", "TEXT NULL"),
+        ("Attendance", "AccessMs", "INTEGER NULL"),
     ];
 
     // Tables added after the first release (same shape EF Core creates for a new database).
@@ -47,6 +57,16 @@ public static class SchemaUpgrade
         """CREATE UNIQUE INDEX IF NOT EXISTS "IX_SubmissionArchives_AttemptId_Revision" ON "SubmissionArchives" ("AttemptId", "Revision")""",
         """CREATE TABLE IF NOT EXISTS "DraftRecoveries" ("Id" TEXT NOT NULL PRIMARY KEY, "AttemptId" TEXT NOT NULL, "Digest" TEXT NOT NULL, "ReceivedMs" INTEGER NOT NULL, "ResponsesJson" TEXT NOT NULL)""",
         """CREATE UNIQUE INDEX IF NOT EXISTS "IX_DraftRecoveries_AttemptId_Digest" ON "DraftRecoveries" ("AttemptId", "Digest")""",
+        """CREATE TABLE IF NOT EXISTS "SyncAccounts" ("Username" TEXT NOT NULL CONSTRAINT "PK_SyncAccounts" PRIMARY KEY, "PasswordHash" TEXT NOT NULL, "Active" INTEGER NOT NULL, "CreatedMs" INTEGER NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS "SyncPending" ("ExamId" TEXT NOT NULL, "CandidateId" TEXT NOT NULL, "AttemptId" TEXT NOT NULL, "DeviceId" TEXT NOT NULL, "Pending" INTEGER NOT NULL, "Submitted" INTEGER NOT NULL, "LocalSavedMs" INTEGER NOT NULL, "ReportedMs" INTEGER NOT NULL, "FetchRequestedMs" INTEGER NULL, "FetchRequestedBy" TEXT NULL, "LastUploadMs" INTEGER NULL, "LastUploadNote" TEXT NULL, CONSTRAINT "PK_SyncPending" PRIMARY KEY ("ExamId", "CandidateId"))""",
+        """CREATE INDEX IF NOT EXISTS "IX_SyncPending_DeviceId" ON "SyncPending" ("DeviceId")""",
+        """CREATE TABLE IF NOT EXISTS "Settings" ("Key" TEXT NOT NULL CONSTRAINT "PK_Settings" PRIMARY KEY, "Value" TEXT NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS "Attendance" ("ExamId" TEXT NOT NULL, "CandidateId" TEXT NOT NULL, "Status" TEXT NOT NULL, "MarkedBy" TEXT NOT NULL, "MarkedMs" INTEGER NOT NULL, CONSTRAINT "PK_Attendance" PRIMARY KEY ("ExamId", "CandidateId"))""",
+        """CREATE TABLE IF NOT EXISTS "Evidence" ("Id" TEXT NOT NULL CONSTRAINT "PK_Evidence" PRIMARY KEY, "CandidateId" TEXT NOT NULL, "ExamId" TEXT NOT NULL, "AttemptId" TEXT NULL, "DeviceId" TEXT NULL, "Kind" TEXT NOT NULL, "Reason" TEXT NOT NULL, "AtMs" INTEGER NOT NULL, "Bytes" INTEGER NOT NULL, "ContentType" TEXT NOT NULL, "Status" TEXT NOT NULL, "RequestedBy" TEXT NULL, "RequestedMs" INTEGER NULL, "Content" BLOB NULL, "UploadedMs" INTEGER NULL)""",
+        """CREATE INDEX IF NOT EXISTS "IX_Evidence_CandidateId" ON "Evidence" ("CandidateId")""",
+        """CREATE TABLE IF NOT EXISTS "Groups" ("Id" TEXT NOT NULL CONSTRAINT "PK_Groups" PRIMARY KEY, "Name" TEXT NOT NULL, "CreatedMs" INTEGER NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS "GroupMembers" ("GroupId" TEXT NOT NULL, "CandidateId" TEXT NOT NULL, CONSTRAINT "PK_GroupMembers" PRIMARY KEY ("GroupId", "CandidateId"))""",
+        """CREATE TABLE IF NOT EXISTS "GroupInvigilators" ("GroupId" TEXT NOT NULL, "StaffId" TEXT NOT NULL, CONSTRAINT "PK_GroupInvigilators" PRIMARY KEY ("GroupId", "StaffId"))""",
     ];
 
     public static async Task RunAsync(ExamDbContext db)

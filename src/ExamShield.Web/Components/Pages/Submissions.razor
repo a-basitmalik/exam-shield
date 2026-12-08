@@ -38,10 +38,15 @@
     </div>
 }
 
+@if (Notice is not null)
+{
+    <div class="sync-notice @(NoticeOk ? "ok" : "warn")" role="status">@Notice <button class="link-button" @onclick="() => Notice = null">Dismiss</button></div>
+}
+
 <GlassCard Title="Assigned students" Class="operations-table">
     <div class="table-wrap">
         <table class="glass-table">
-            <thead><tr><th>Roll number</th><th>Student</th><th>Status</th><th>Answers on server</th><th>Submitted at (PKT)</th><th>Records</th></tr></thead>
+            <thead><tr><th>Roll number</th><th>Student</th><th>Status</th><th>Answers on server</th><th>Submitted at (PKT)</th><th>Saved on student computer</th><th>Records</th></tr></thead>
             <tbody>
                 @foreach (var row in VisibleRows)
                 {
@@ -52,6 +57,16 @@
                         </td>
                         <td>@row.Answered / @row.Total</td>
                         <td>@(row.SubmittedMs is long ms ? DateTimeOffset.FromUnixTimeMilliseconds(ms).ToOffset(TimeSpan.FromHours(5)).ToString("dd MMM HH:mm:ss") : "—")</td>
+                        <td class="sync-cell">
+                            @{ var sync = Sync.GetValueOrDefault(row.CandidateId); var (text, tone) = SyncText(sync); }
+                            <small class="sync-state @tone">@text</small>
+                            @if (CanFetch)
+                            {
+                                <button class="glass-button compact fetch-latest" disabled="@(sync is null || sync.Pending <= 0 || Fetching.Contains(row.CandidateId))"
+                                        title="@(sync is { Pending: > 0 } ? "Ask the student's computer to upload what it saved now" : "Nothing to fetch: everything this student saved is already on the server")"
+                                        @onclick="() => FetchLatest(row)">@(Fetching.Contains(row.CandidateId) ? "Requesting…" : "Fetch latest")</button>
+                            }
+                        </td>
                         <td>
                             @if (row.AttemptId is Guid id)
                             {
@@ -80,6 +95,43 @@
     private List<ExamRepository.MonitorRow> Rows = [];
     private List<ExamRepository.ArchiveLink> Archives = [];
     private Dictionary<Guid, List<Guid>> Recoveries = [];
+    private Dictionary<Guid, ExamRepository.SyncStatus> Sync = [];
+    private readonly HashSet<Guid> Fetching = [];
+    private string? Notice;
+    private bool NoticeOk;
+    private bool CanFetch => Store.CurrentUser?.Role is Role.SuperAdmin or Role.Examiner;
+
+    private static string Clock(long ms) => DateTimeOffset.FromUnixTimeMilliseconds(ms).ToOffset(TimeSpan.FromHours(5)).ToString("HH:mm:ss");
+
+    /// What the student's computer holds that the server does not, in words staff can act on.
+    private (string Text, string Tone) SyncText(ExamRepository.SyncStatus? s)
+    {
+        if (s is null) return ("Nothing reported", "muted");
+        var online = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - s.DeviceLastSeenMs < 60_000;
+        if (s.Pending > 0)
+        {
+            var where = online ? $"{s.Device} (online)" : $"{s.Device} (offline since {Clock(s.DeviceLastSeenMs)})";
+            if (s.FetchRequestedMs is long asked)
+                return (online ? $"Fetch requested at {Clock(asked)}. Waiting for {s.Device} to upload {s.Pending} answer(s)…"
+                               : $"Fetch requested at {Clock(asked)}. {where} will upload {s.Pending} answer(s) as soon as it reconnects.", "warn");
+            return ($"{s.Pending} answer(s){(s.Submitted ? " and a submission" : "")} on {where} not yet uploaded · saved there {Clock(s.LocalSavedMs)}", "warn");
+        }
+        return s.LastUploadMs is long up ? ($"Up to date · last upload {Clock(up)}. {s.LastUploadNote}", "ok") : ("Up to date", "ok");
+    }
+
+    private async Task FetchLatest(ExamRepository.MonitorRow row)
+    {
+        if (!CanFetch || !Fetching.Add(row.CandidateId)) return;
+        try
+        {
+            var message = await Repo.RequestFetchAsync(ExamId, row.CandidateId, Store.CurrentUser?.DisplayName ?? "staff");
+            NoticeOk = !message.StartsWith("There is no", StringComparison.Ordinal);
+            Notice = $"{row.Name} ({row.Number}): {message}";
+            await Reload();
+        }
+        catch (Exception) { NoticeOk = false; Notice = $"Could not send the fetch request for {row.Name}. Try again."; }
+        finally { Fetching.Remove(row.CandidateId); }
+    }
     private string Filter = "All", Search = "";
     private Timer? _timer;
     private bool _busy;
@@ -121,7 +173,18 @@
             var rows = await Repo.GetMonitorAsync(id);
             var archives = await Repo.GetArchiveLinksAsync(id);
             var recoveries = await Repo.GetRecoveryLinksAsync(id);
-            if (id == ExamId) (Rows, Archives, Recoveries) = (rows, archives, recoveries);
+            var sync = await Repo.GetSyncStatusAsync(id);
+            if (id == ExamId)
+            {
+                foreach (var (candidate, status) in sync)
+                    if (Sync.GetValueOrDefault(candidate) is { Pending: > 0 } before && status.Pending == 0 && status.LastUploadMs is long up && up > (before.LastUploadMs ?? 0))
+                    {
+                        var who = rows.FirstOrDefault(r => r.CandidateId == candidate);
+                        NoticeOk = true;
+                        Notice = $"Latest data received from {status.Device} for {who?.Name ?? "a student"} at {Clock(up)}. {status.LastUploadNote}";
+                    }
+                (Rows, Archives, Recoveries, Sync) = (rows, archives, recoveries, sync);
+            }
         }
         finally { _busy = false; }
     }

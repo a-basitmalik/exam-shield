@@ -39,6 +39,7 @@ builder.Services.AddDbContextFactory<ExamDbContext>(o => o.UseSqlite($"Data Sour
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<ExamRepository>();
 builder.Services.AddSingleton<LoginThrottle>();
+builder.Services.AddSingleton<SyncTokens>();
 builder.Services.AddSingleton<LiveBroker>();
 builder.Services.AddSingleton<SubmissionPdf>();
 builder.Services.AddHostedService<SubmissionPdfWorker>();
@@ -86,6 +87,7 @@ await Seeder.SeedPilotAsync(app.Services.GetRequiredService<IDbContextFactory<Ex
     builder.Configuration["EXAMSHIELD_PILOT_CANDIDATE_PASSWORD"]);
 await app.Services.GetRequiredService<ExamRepository>().InitializeSubjectsAsync();
 await app.Services.GetRequiredService<ExamRepository>().SyncEnrolmentAsync();
+await app.Services.GetRequiredService<ExamRepository>().InitializeSyncAccountAsync();
 if (args.Contains("--initialize-only", StringComparer.Ordinal)) return;
 
 if (!app.Environment.IsDevelopment())
@@ -94,7 +96,25 @@ if (!app.Environment.IsDevelopment())
     app.UseHsts();
 }
 
-app.UseStaticFiles();
+// Students sit tests only in the ExamShield Student app: the browser version of the candidate client is closed.
+// Both apps add "ExamShieldStudent/<version>" to their user agent; the app's own computer check-in carries its device token.
+if (!app.Environment.IsDevelopment())
+{
+    app.Use(async (http, next) =>
+    {
+        var path = http.Request.Path;
+        var candidate = path.StartsWithSegments("/candidate") || path.StartsWithSegments("/api/candidate") || path.StartsWithSegments("/api/sync");
+        var fromApp = (http.Request.Headers.UserAgent.ToString()).Contains("ExamShieldStudent/", StringComparison.Ordinal) ||
+                      (path.StartsWithSegments("/api/candidate/workstation") && http.Request.Headers.ContainsKey("X-ExamShield-Device"));
+        if (!candidate || fromApp) { await next(); return; }
+        if (path.StartsWithSegments("/api")) { http.Response.StatusCode = 403; await http.Response.WriteAsJsonAsync(new { error = "Use the ExamShield Student app to sit your tests." }); return; }
+        http.Response.Redirect("/download/?app-only=1");
+    });
+}
+
+var contentTypes = new Microsoft.AspNetCore.StaticFiles.FileExtensionContentTypeProvider();
+contentTypes.Mappings[".bin"] = "application/octet-stream";      // on-device proctoring model weights
+app.UseStaticFiles(new StaticFileOptions { ContentTypeProvider = contentTypes });
 app.MapStaticAssets();
 app.UseAuthentication();
 app.UseAuthorization();
@@ -108,6 +128,8 @@ app.MapGet("/downloads/{name}", (string name) =>
 });
 app.MapCandidateApi();
 app.MapStaffApi();
+app.MapSyncApi();
+app.MapProctoringApi();
 app.MapLiveViewApi();
 app.MapFallbackToFile("/candidate/{*path:nonfile}", "candidate/index.html");
 app.MapFallbackToFile("/download/{*path:nonfile}", "download/index.html");

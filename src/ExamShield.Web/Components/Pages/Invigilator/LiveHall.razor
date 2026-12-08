@@ -17,7 +17,6 @@
         <select aria-label="Examination" value="@ExamId" @onchange="ChangeExam">
             @foreach (var e in Exams) { <option value="@e.Id">@e.Code · @e.Title</option> }
         </select>
-        <a class="glass-button" href="/candidate/" target="_blank" rel="noopener">Open candidate client ↗</a>
     </Actions>
 </PageHeader>
 
@@ -47,16 +46,27 @@
             </div>
             <div class="table-wrap">
                 <table class="glass-table">
-                    <thead><tr><th>Cand.</th><th>Name</th><th>State</th><th>Answered</th><th>Flagged</th><th>Last seen</th><th>Ends</th><th>Events</th></tr></thead>
+                    <thead><tr><th>Cand.</th><th>Name</th><th>Attendance</th><th>Test access</th><th>State</th><th>Answered</th><th>Flagged</th><th>Last seen</th><th>Ends</th><th>Events</th></tr></thead>
                     <tbody>
                         @foreach (var r in Visible)
                         {
                             <tr @onclick="() => Select(r.CandidateId)" style="cursor:pointer;@(r.CandidateId == SelectedId ? "background:rgba(255,255,255,.06)" : "")">
                                 <td>@r.Number</td><td>@r.Name</td>
+                                <td @onclick:stopPropagation="true" class="att-cell">
+                                    @{ var att = Attendance.GetValueOrDefault(r.CandidateId)?.Status; }
+                                    <button type="button" class="att-btn @(att == ExamRepository.Present ? "on" : null)" title="Present" @onclick="() => Mark(r.CandidateId, ExamRepository.Present)">P</button>
+                                    <button type="button" class="att-btn absent @(att == ExamRepository.Absent ? "on" : null)" title="Absent" @onclick="() => Mark(r.CandidateId, ExamRepository.Absent)">A</button>
+                                </td>
+                                <td @onclick:stopPropagation="true">
+                                    @{ var acc = Attendance.GetValueOrDefault(r.CandidateId)?.Access; }
+                                    <span class="access-note">@(acc == ExamRepository.AccessGiven ? "Given" : acc == ExamRepository.AccessBlocked ? "Blocked" : "Waiting")</span>
+                                    @if (acc == ExamRepository.AccessBlocked) { <button type="button" class="mini-btn" @onclick="() => Unblock(r.CandidateId)">Unblock access</button> }
+                                    else { <button type="button" class="mini-btn danger" @onclick="() => SetAccess(r.CandidateId, false)">Block access</button> }
+                                </td>
                                 <td><StatusBadge Tone="@Tone(r.State)">@r.State</StatusBadge></td>
                                 <td>@r.Answered / @r.Total</td><td>@r.Flagged</td>
                                 <td>@(r.LastSeenMs is { } s ? Ago(now - s) : "—")</td>
-                                <td>@Local(r.DeadlineMs)@(r.ExtraMinutes > 0 ? $" (+{r.ExtraMinutes})" : "")</td>
+                                <td>@Local(r.DeadlineMs)@(r.ExtraMinutes != 0 ? $" ({r.ExtraMinutes:+#;-#})" : "")</td>
                                 <td>@(r.OpenIncidents > 0 ? r.OpenIncidents.ToString() : "—")</td>
                             </tr>
                         }
@@ -76,8 +86,13 @@
                         <div><span>Submitted</span><strong>@(Selected.SubmittedMs is { } sm ? Local(sm) : "—")</strong></div>
                     </div>
                     <div class="field-group" style="margin-top:14px"><label for="extra">Extra time (minutes)</label><input id="extra" type="number" min="0" max="600" @bind="Extra" /></div>
+                    <div class="field-group"><label for="endtime">Or set this student's end time (PKT)</label><input id="endtime" type="time" @bind="EndTime" /></div>
                     <div class="action-stack">
                         <GlassButton OnClick="SaveExtra">Set extra time</GlassButton>
+                        <GlassButton OnClick="SaveEndTime">Set end time</GlassButton>
+                        <a class="glass-button" href="@($"{StudentBase}/students/{Selected.CandidateId}")">Open student details</a>
+                        <GlassButton OnClick="() => SignOutEverywhere(Selected.CandidateId)">Sign out of all computers</GlassButton>
+                        @if (Selected.AttemptId is { } sid2 && Selected.State is "Submitted" or "Auto-submitted" && !Selected.ReopenRequested) { <GlassButton OnClick="() => ReopenNow(sid2)">Reopen test now</GlassButton> }
                         <GlassButton OnClick="() => MessageFor = Selected.CandidateId">Message this candidate</GlassButton>
                         <GlassButton OnClick="() => WatchOpen = true">Camera &amp; mic</GlassButton>
                         @if (Selected.AttemptId is { } lid && Selected.State == "Locked") { <GlassButton Variant="primary" OnClick="() => Approve(lid)">Allow to continue</GlassButton> }
@@ -99,6 +114,10 @@
             <GlassCard Title="Test controls" Eyebrow="Whole session">
                 <div class="action-stack">
                     <GlassButton Variant="primary" OnClick="() => MessageFor = Guid.Empty">Message all candidates</GlassButton>
+                    <GlassButton OnClick="MarkAllPresent">Mark everyone shown present</GlassButton>
+                    <GlassButton Variant="primary" OnClick="GiveAllPresent">Start exam</GlassButton>
+                    <small class="hint">Start exam lets every student marked present begin. Students marked present later can begin straight away.</small>
+                    <label class="ops-checkbox"><input type="checkbox" checked="@Exam.RequireAttendance" @onchange="ToggleAttendance" /> Require attendance and test access to start</label>
                     <GlassButton OnClick="OpenNow">Open test now (@Exam.DurationMinutes min)</GlassButton>
                     <GlassButton OnClick="() => ConfirmClose = true">Close test now</GlassButton>
                 </div>
@@ -169,6 +188,10 @@
     private string ToastTitle { get; set; } = "";
     private System.Threading.Timer? _timer;
     private string Who => Store.CurrentUser?.DisplayName ?? "Invigilator";
+    private Dictionary<Guid, AttendanceRow> Attendance = [];
+    private TimeOnly? EndTime;
+    private (HashSet<Guid> WholeExams, Dictionary<Guid, HashSet<Guid>> GroupStudents)? Scoped;
+    private string StudentBase => Store.CurrentUser?.Role == Role.SuperAdmin ? "/admin" : "/invigilator";
 
     private IEnumerable<ExamRepository.MonitorRow> Visible => Rows.Where(r =>
         (string.IsNullOrWhiteSpace(Search) || r.Number.Contains(Search, StringComparison.OrdinalIgnoreCase) || r.Name.Contains(Search, StringComparison.OrdinalIgnoreCase)) &&
@@ -179,9 +202,10 @@
         var all = (await Repo.GetExamsAsync()).Where(e => e.Status is not (ExamStatus.Draft or ExamStatus.Cancelled));
         if (Store.CurrentUser is { Role: not Role.SuperAdmin } me)
         {
-            // Invigilators only see the exams an administrator assigned to them, whatever the subject.
-            var mine = await Repo.GetInvigilatorExamIdsAsync(me.Id);
-            all = all.Where(e => mine.Contains(e.Id));
+            // Invigilators see the exams assigned to them, and the students of their groups in other exams.
+            var scope = await Repo.GetInvigilatorScopeAsync(me.Id);
+            Scoped = scope;
+            all = all.Where(e => scope.WholeExams.Contains(e.Id) || scope.GroupStudents.ContainsKey(e.Id));
         }
         Exams = all.ToList();
         ExamId = Exams.FirstOrDefault(e => e.Status == ExamStatus.Running)?.Id ?? Exams.FirstOrDefault()?.Id ?? Guid.Empty;
@@ -193,12 +217,72 @@
     {
         Exam = await Repo.GetExamRowAsync(ExamId);
         Rows = await Repo.GetMonitorAsync(ExamId);
+        if (Scoped is { } s && !s.WholeExams.Contains(ExamId))
+            Rows = Rows.Where(r => s.GroupStudents.GetValueOrDefault(ExamId)?.Contains(r.CandidateId) == true).ToList();
+        Attendance = await Repo.GetAttendanceAsync(ExamId);
         Messages = await Repo.GetMessagesAsync(ExamId);
         Events = SelectedId is { } id ? await Repo.GetEventsAsync(ExamId, id) : [];
     }
 
     private async Task ChangeExam(ChangeEventArgs e) { ExamId = Guid.Parse((string)e.Value!); SelectedId = null; await Reload(); }
-    private async Task Select(Guid id) { SelectedId = id; Extra = Rows.First(r => r.CandidateId == id).ExtraMinutes; await Reload(); }
+    private async Task Select(Guid id)
+    {
+        SelectedId = id;
+        var row = Rows.First(r => r.CandidateId == id);
+        Extra = Math.Max(0, row.ExtraMinutes);
+        EndTime = TimeOnly.FromDateTime(DateTimeOffset.FromUnixTimeMilliseconds(row.DeadlineMs).ToOffset(TimeSpan.FromHours(5)).DateTime);
+        await Reload();
+    }
+    private async Task Mark(Guid candidate, string status)
+    {
+        var current = Attendance.GetValueOrDefault(candidate)?.Status;
+        await Repo.MarkAttendanceAsync(ExamId, [candidate], current == status ? null : status, Who);
+        await Reload();
+    }
+    private async Task MarkAllPresent()
+    {
+        var n = await Repo.MarkAttendanceAsync(ExamId, Visible.Select(r => r.CandidateId).ToList(), ExamRepository.Present, Who);
+        await Reload(); Show("Attendance saved", $"{n} student(s) marked present.");
+    }
+    private async Task SetAccess(Guid candidate, bool give)
+    {
+        var (changed, notPresent) = await Repo.SetAccessAsync(ExamId, [candidate], give, Who);
+        await Reload();
+        if (notPresent > 0) Show("Mark the student present first", "Only students marked present can be given test access.");
+        else if (changed > 0) Show(give ? "Test access given" : "Test access blocked", give ? "The student can start after their checks." : "The student cannot start until you give access again.");
+    }
+    private async Task GiveAllPresent()
+    {
+        var (given, missing) = await Repo.StartExamForPresentAsync(ExamId, Who, Scoped is { } s && !s.WholeExams.Contains(ExamId) ? Rows.Select(r => r.CandidateId).ToList() : null);
+        await Reload();
+        Show("Exam started", $"{given} present student(s) can begin; students already waiting enter automatically." + (missing > 0 ? $" {missing} not marked present cannot start." : ""));
+    }
+    private async Task Unblock(Guid candidate)
+    {
+        await Repo.UnblockAccessAsync(ExamId, candidate, Who); await Reload();
+        Show("Access unblocked", "The student can continue once the exam has been started.");
+    }
+    private async Task ToggleAttendance(ChangeEventArgs e)
+    {
+        var on = e.Value is true;
+        await Repo.SetAttendanceRequiredAsync(ExamId, on); await Reload();
+        Show("Attendance rule saved", on ? "Only students marked present and given test access can start." : "Students can start without attendance or test access.");
+    }
+    private async Task SaveEndTime()
+    {
+        if (Selected is null || EndTime is not { } t || Exam is null) return;
+        var day = DateTimeOffset.FromUnixTimeMilliseconds(Selected.DeadlineMs).ToOffset(TimeSpan.FromHours(5));
+        var end = new DateTimeOffset(day.Year, day.Month, day.Day, t.Hour, t.Minute, 0, TimeSpan.FromHours(5));
+        if (end.ToUnixTimeMilliseconds() < Exam.StartsAtMs) end = end.AddDays(1);
+        try { var deadline = await Repo.SetEndTimeAsync(ExamId, Selected.CandidateId, end.ToUnixTimeMilliseconds(), Who); await Reload(); Show("End time saved", $"{Selected.Number} now ends at {Local(deadline)}. Their test is submitted automatically then."); }
+        catch (ArgumentException ex) { Show("Check the end time", ex.Message); }
+    }
+    private async Task SignOutEverywhere(Guid candidate) { await Repo.SignOutEverywhereAsync(candidate, Who); await Reload(); Show("Signed out", "The student was signed out of every computer and can sign in again on one."); }
+    private async Task ReopenNow(Guid attemptId)
+    {
+        var ok = await Repo.ReopenAsync(attemptId, Who, withoutRequest: true);
+        await Reload(); Show(ok ? "Test reopened" : "Reopen unavailable", ok ? "The student can continue until their end time." : "The test has closed for this student. Set a later end time first.");
+    }
     private async Task SaveExtra()
     {
         if (Selected is null) return;

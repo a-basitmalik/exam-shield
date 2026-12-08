@@ -1,3 +1,4 @@
+[hidden] { display: none !important; }
 /* ExamShield candidate client: a calm, white test player with a header bar, the
    question in the middle and a numbered navigation bar along the bottom. */
 :root {
@@ -121,6 +122,9 @@ a { color: var(--primary); }
 .receipt { margin-top: 8px; font-size: .88rem; color: var(--ink-2); }
 .banner { display: flex; gap: 12px; align-items: flex-start; padding: 14px 16px; border-radius: 6px; border: 1px solid #b7d3ea; background: #eef5fb; margin-bottom: 18px; }
 .banner.ok { border-color: #b9dcbc; background: #eef7ef; }
+.banner.warn { border-color: #f0d49a; background: #fff7e6; color: #5c3d00; }
+.banner.warn b { display: block; margin-bottom: 2px; }
+.banner.warn div > div:last-child:empty { display: none; }
 .banner svg { width: 22px; height: 22px; color: var(--ok); flex: none; margin-top: 1px; }
 .empty { padding: 26px; text-align: center; color: var(--ink-3); background: var(--bg); border: 1px dashed var(--line-2); border-radius: 6px; }
 

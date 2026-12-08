@@ -31,9 +31,11 @@ public static class CandidateApi
                 {
                     var repo = context.HttpContext.RequestServices.GetRequiredService<ExamRepository>();
                     if (!Guid.TryParse(context.Principal?.FindFirstValue(ClaimTypes.NameIdentifier), out var id) ||
-                        await repo.GetCandidateAsync(id) is not { Active: true } candidate ||
-                        candidate.SecurityStamp != (context.Principal?.FindFirstValue("examshield_candidate_stamp") ?? ""))
+                        !await repo.ValidateCandidateSessionAsync(id, context.Principal?.FindFirstValue("examshield_candidate_stamp") ?? "", context.Principal?.FindFirstValue("sid")))
+                    {
                         context.RejectPrincipal();
+                        await context.HttpContext.SignOutAsync(Scheme);
+                    }
                 };
             })
             .AddCookie(StaffApi.Scheme, o =>
@@ -72,7 +74,9 @@ public static class CandidateApi
             {
                 var repo = http.RequestServices.GetRequiredService<ExamRepository>();
                 if (await repo.CheckSessionAsync(Me(http.User), attemptId, Sid(http.User), http.Request.Headers["X-ExamShield-Device"].FirstOrDefault()) is { } locked)
-                    return Results.Json(new { error = locked[8..], locked = true }, statusCode: 423);
+                    return locked.StartsWith("BLOCKED: ", StringComparison.Ordinal)
+                        ? Results.Json(new { error = locked[9..], blocked = true }, statusCode: 423)
+                        : Results.Json(new { error = locked[8..], locked = true }, statusCode: 423);
             }
             return await next(ctx);
         }
@@ -133,7 +137,11 @@ public static class CandidateApi
                 return Results.Json(new { error = "The username or password is incorrect." }, statusCode: 401);
             }
             throttle.Succeeded("student", accountKey);
-            var identity = new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, cand.Id.ToString()), new Claim(ClaimTypes.Name, cand.Name), new Claim("sid", Guid.NewGuid().ToString("N")), new Claim("examshield_candidate_stamp", cand.SecurityStamp)], Scheme);
+            var sid = Guid.NewGuid().ToString("N");
+            if (await repo.ClaimSessionAsync(cand.Id, sid, http.Request.Headers["X-ExamShield-Device"].FirstOrDefault(),
+                    http.Request.Headers["X-ExamShield-Browser"].FirstOrDefault(), http.Connection.RemoteIpAddress?.ToString()) is { } busy)
+                return Results.Json(new { error = busy, signedInElsewhere = true }, statusCode: 409);
+            var identity = new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, cand.Id.ToString()), new Claim(ClaimTypes.Name, cand.Name), new Claim("sid", sid), new Claim("examshield_candidate_stamp", cand.SecurityStamp)], Scheme);
             await http.SignInAsync(Scheme, new ClaimsPrincipal(identity));
             return Results.Ok(new { cand.Number, cand.Name });
         }).AddEndpointFilter(RequireClientHeader).RequireRateLimiting("sign-in");
@@ -141,9 +149,9 @@ public static class CandidateApi
         api.MapPost("/logout", async (HttpContext http, ExamRepository repo) =>
         {
             var auth = await http.AuthenticateAsync(Scheme);
-            if (auth.Succeeded) await repo.LockOnLogoutAsync(Me(auth.Principal!), Sid(auth.Principal!));
+            var submitted = auth.Succeeded ? await repo.SubmitOnLogoutAsync(Me(auth.Principal!), Sid(auth.Principal!)) : 0;
             await http.SignOutAsync(Scheme);
-            return Results.Ok();
+            return Results.Ok(new { submitted });
         }).AddEndpointFilter(RequireClientHeader);
 
         var me = api.MapGroup("").RequireAuthorization(p => p.AddAuthenticationSchemes(Scheme).RequireAuthenticatedUser());
@@ -164,6 +172,10 @@ public static class CandidateApi
                     microphoneCheck = new { minRms = ExamRepository.MicrophoneMinRms, minActiveMs = ExamRepository.MicrophoneMinActiveMs, windowMs = ExamRepository.MicrophoneWindowMs }
                 })
                 : Results.Unauthorized());
+
+        // Shown before logging out: these tests are submitted if the student logs out now.
+        me.MapGet("/open-tests", async (ClaimsPrincipal user, ExamRepository repo) =>
+            Results.Ok(new { tests = await repo.GetOpenTestsForSessionAsync(Me(user), Sid(user)) }));
 
         me.MapPost("/identity", async (IdentityBody body, ClaimsPrincipal user, ExamRepository repo) =>
         {
@@ -187,12 +199,23 @@ public static class CandidateApi
         {
             var (attemptId, error) = await repo.StartAsync(Me(user), examId, body.AccessCode, Sid(user), requirePermission: true,
                 deviceToken: http.Request.Headers["X-ExamShield-Device"].FirstOrDefault(), requestAgain: body.RequestAgain);
-            if (error == ExamRepository.PendingStart) return Results.Accepted(value: new { pending = true });
+            if (error == ExamRepository.PendingStart) return Results.Accepted(value: new { pending = true, message = "Waiting for the invigilator to approve your start." });
+            if (error?.StartsWith(ExamRepository.PendingPrefix, StringComparison.Ordinal) == true)
+                return Results.Accepted(value: new { pending = true, message = error[ExamRepository.PendingPrefix.Length..] });
             if (error?.StartsWith(ExamRepository.RejectedStartPrefix, StringComparison.Ordinal) == true)
                 return Results.Conflict(new { error = error[ExamRepository.RejectedStartPrefix.Length..], rejected = true });
             if (error is not null && error.StartsWith("LOCKED: ")) return Results.Json(new { error = error[8..], locked = true }, statusCode: 423);
             return attemptId is null ? Results.BadRequest(new { error }) : Results.Ok(new { attemptId });
         }).AddEndpointFilter(RequireClientHeader);
+
+        // The Student app keeps an encrypted copy of the student's tests so they can be taken without a connection.
+        verified.MapGet("/offline-package", async (ClaimsPrincipal user, ExamRepository repo, HttpContext http) =>
+        {
+            http.Response.Headers.CacheControl = "private, no-store";
+            var device = http.Request.Headers["X-ExamShield-Device"].FirstOrDefault();
+            return await repo.GetOfflinePackageAsync(Me(user), device) is { } package ? Results.Ok(package)
+                : Results.Json(new { error = "Offline tests are only available in the ExamShield Student app." }, statusCode: 403);
+        });
 
         verified.MapPost("/tests/{examId:guid}/reopen", async (Guid examId, ClaimsPrincipal user, ExamRepository repo) =>
             await repo.RequestReopenAsync(Me(user), examId) ? Results.Ok() : Results.Conflict(new { error = "This test is no longer eligible to reopen." }))

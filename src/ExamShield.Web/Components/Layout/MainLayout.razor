@@ -70,7 +70,6 @@ else
                     <a class="subject-chip" href="/examiner/subjects" title="Choose a different subject"><b>@(Scope.Selected.Length > 0 ? Scope.Selected : Scope.Allowed.Count == 0 ? "No subject assigned" : "All my subjects")</b><span>Change subject</span></a>
                 }
                 <div class="topbar-actions">
-                    <a class="glass-button" href="/account/password">Change password</a>
                     <time datetime="@DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(5)).ToString("yyyy-MM-ddTHH:mm:sszzz")">@DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(5)).ToString("ddd, dd MMM · HH:mm") PKT</time>
                 </div>
             </header>
@@ -134,7 +133,8 @@ else
     {
         Role.SuperAdmin =>
         [
-            new("dashboard", "Submissions", "/admin", true), new("monitor", "Live monitoring", "/admin/live"),
+            new("dashboard", "Submissions", "/admin", true), new("plus", "Add exam", "/admin/exams/new"), new("monitor", "Live monitoring", "/admin/live"),
+            new("users", "Student groups", "/admin/groups"),
             new("devices", "Seating and computers", "/admin/seating"), new("exams", "Subjects", "/admin/subjects"), new("users", "Accounts", "/admin/users"), new("monitor", "Staff", "/admin/staff"),
             new("warning", "Incident center", "/admin/incidents"),
             new("check", "Marking", "/examiner/marking"), new("reports", "Results", "/examiner/results")
@@ -145,11 +145,11 @@ else
             new("control", "Exam builder", "/examiner/builder"), new("time", "Exam schedule", "/examiner/schedule"),
             new("devices", "Seating and computers", "/examiner/seating"), new("check", "Marking", "/examiner/marking"),
             new("reports", "Results", "/examiner/results"), new("plus", "Import questions", "/examiner/import"),
-            .. (CanInvigilate ? new NavItem[] { new("monitor", "Live hall", "/invigilator"), new("warning", "Incident center", "/invigilator/incidents") } : [])
+            .. (CanInvigilate ? new NavItem[] { new("monitor", "Live hall", "/invigilator"), new("users", "My groups", "/invigilator/groups"), new("warning", "Incident center", "/invigilator/incidents") } : [])
         ],
         Role.Invigilator =>
         [
-            new("monitor", "Live hall", "/invigilator", true), new("devices", "Seating and computers", "/invigilator/seating"),
+            new("monitor", "Live hall", "/invigilator", true), new("users", "My groups", "/invigilator/groups"), new("devices", "Seating and computers", "/invigilator/seating"),
             new("reports", "Submissions", "/invigilator/submissions"), new("warning", "Incident center", "/invigilator/incidents")
         ],
         _ => []

@@ -186,6 +186,8 @@ public sealed class AutoSubmitService(ExamRepository repository, ILogger<AutoSub
             try
             {
                 var n = await repository.AutoSubmitDueAsync();
+                var signedOut = await repository.PreExamSignOutAsync();
+                if (signedOut > 0) log.LogInformation("Signed {Count} student(s) out before their test", signedOut);
                 if (n > 0) log.LogInformation("Auto-submitted {Count} attempt(s) at the deadline", n);
                 if (repository.NowMs >= nextPhotoCleanup)
                 {

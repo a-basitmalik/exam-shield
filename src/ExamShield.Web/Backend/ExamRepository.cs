@@ -296,7 +296,8 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
 
     public sealed record TestCard(Guid ExamId, string Code, string Title, string Subject, long StartsAtMs, long DeadlineMs,
         int DurationMinutes, int ExtraMinutes, string State, Guid? AttemptId, long? SubmittedMs, string? ReceiptCode,
-        bool NeedsAccessCode, int QuestionCount, int TotalMarks, double? Score, bool ResultsReleased);
+        bool NeedsAccessCode, int QuestionCount, int TotalMarks, double? Score, bool ResultsReleased,
+        double? McqScore = null, int McqTotal = 0, int WrittenCount = 0, string? Access = null);
 
     public Task<List<TestCard>> GetTestsAsync(Guid candidateId) => Read(async db =>
     {
@@ -307,6 +308,13 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
                           select new { e, a.ExtraMinutes }).ToListAsync();
         var attempts = await db.Attempts.Where(x => x.CandidateId == candidateId).ToListAsync();
         var counts = await db.ExamQuestions.GroupBy(x => x.ExamId).Select(g => new { g.Key, N = g.Count() }).ToDictionaryAsync(x => x.Key, x => x.N);
+        var examIds = rows.Select(r => r.e.Id).ToList();
+        var kinds = await (from eq in db.ExamQuestions join q in db.Questions on eq.QuestionId equals q.Id
+                           where examIds.Contains(eq.ExamId) select new { eq.ExamId, q.Id, q.Type, q.Marks }).ToListAsync();
+        var done = attempts.Where(a => a.Status is (int)AttemptStatus.Submitted or (int)AttemptStatus.AutoSubmitted).Select(a => a.Id).ToList();
+        var awarded = await db.Responses.Where(r => done.Contains(r.AttemptId)).Select(r => new { r.AttemptId, r.QuestionId, r.Awarded }).ToListAsync();
+        var marks = await db.Attendance.Where(x => x.CandidateId == candidateId && examIds.Contains(x.ExamId)).ToDictionaryAsync(x => x.ExamId);
+        static bool Choice(int t) => t is (int)QuestionType.SingleChoice or (int)QuestionType.MultipleChoice or (int)QuestionType.TrueFalse;
         return rows.Where(r => Visible(r.e)).Select(r =>
         {
             var attempt = attempts.FirstOrDefault(x => x.ExamId == r.e.Id);
@@ -321,13 +329,21 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
                 _ => "open",
             };
             var reference = string.Equals(r.e.Code, r.e.AccessCode ?? r.e.Code, StringComparison.OrdinalIgnoreCase) ? "" : r.e.Code;
+            var mine = kinds.Where(k => k.ExamId == r.e.Id).ToList();
+            double? mcq = null;
+            if (attempt is not null && done.Contains(attempt.Id))
+                mcq = mine.Where(k => Choice(k.Type)).Sum(k => awarded.FirstOrDefault(x => x.AttemptId == attempt.Id && x.QuestionId == k.Id)?.Awarded ?? 0);
+            var mark = marks.GetValueOrDefault(r.e.Id);
+            var access = !r.e.RequireAttendance ? null : mark?.Access == AccessBlocked ? "blocked" : mark?.Status != Present ? "not-present" : mark.Access == AccessGiven ? "given" : "waiting";
             return new TestCard(r.e.Id, reference, r.e.Title, r.e.Subject, r.e.StartsAtMs, deadline, r.e.DurationMinutes, r.ExtraMinutes,
                 state, attempt?.Id, attempt?.SubmittedMs, attempt?.ReceiptCode, true,
-                counts.GetValueOrDefault(r.e.Id), r.e.TotalMarks, attempt is { ResultsReleased: true } ? attempt.Score : null, attempt?.ResultsReleased ?? false);
+                counts.GetValueOrDefault(r.e.Id), r.e.TotalMarks, attempt is { ResultsReleased: true } ? attempt.Score : null, attempt?.ResultsReleased ?? false,
+                mcq, mine.Where(k => Choice(k.Type)).Sum(k => k.Marks), mine.Count(k => !Choice(k.Type)), access);
         }).OrderBy(t => t.State is "closed" or "missed").ThenBy(t => t.StartsAtMs).ToList();
     });
 
     public const string PendingStart = "Waiting for staff approval.";
+    public const string PendingPrefix = "PENDING: ";
     public const string RejectedStartPrefix = "START REJECTED: ";
     private const string StartRequest = "Start permission requested";
     private const string ReopenRequest = "Reopen requested";
@@ -354,7 +370,16 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
             {
                 if (!string.Equals(exam.AccessCode ?? exam.Code, accessCode?.Trim(), StringComparison.OrdinalIgnoreCase))
                     return (null, "That code is not correct. Ask your invigilator for the test code.");
-                if (requirePermission)
+                var startedByInvigilator = false;
+                if (exam.RequireAttendance)
+                {
+                    var mark = await db.Attendance.FindAsync(examId, candidateId);
+                    if (mark?.Access == AccessBlocked) return (null, BlockedMessage);
+                    if (mark?.Status != Present) return (null, PendingPrefix + NotPresentMessage);
+                    if (mark.Access != AccessGiven) return (null, PendingPrefix + NoAccessMessage);
+                    startedByInvigilator = true;      // the invigilator took attendance and started the test: no second approval
+                }
+                if (requirePermission && !startedByInvigilator)
                 {
                     var request = await db.Events.FirstOrDefaultAsync(e => e.ExamId == examId && e.CandidateId == candidateId && e.Type == StartRequest);
                     if (request is null)
@@ -390,6 +415,8 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
                     ? "Your answers were submitted automatically when the time ran out."
                     : "You have already submitted this test. It cannot be opened again.");
             }
+            else if (exam.RequireAttendance && (await db.Attendance.FindAsync(examId, candidateId))?.Access == AccessBlocked)
+                return (null, BlockedMessage);
             else if (sessionId is not null && Gate(db, exam, attempt, sessionId, now) is { } locked)
                 return (null, locked);
             if (exam.Status is (int)ExamStatus.Scheduled or (int)ExamStatus.Prepared or (int)ExamStatus.Ready) exam.Status = (int)ExamStatus.Running;
@@ -529,9 +556,9 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
         });
     }
 
-    public sealed record ClientEvent(string Type, string? Detail, long? AtMs);
+    public sealed record ClientEvent(string Type, string? Detail, long? AtMs, Guid? EvidenceId = null, string? EvidenceKind = null, int? EvidenceBytes = null, string? EvidenceType = null);
     public sealed record MessageView(Guid Id, string Body, string Author, long AtMs);
-    public sealed record HeartbeatResult(long ServerNowMs, long DeadlineMs, string Status, IReadOnlyList<MessageView> Messages);
+    public sealed record HeartbeatResult(long ServerNowMs, long DeadlineMs, string Status, IReadOnlyList<MessageView> Messages, EvidenceRequests? Evidence = null);
 
     private static readonly Dictionary<string, (IncidentSeverity Severity, string Label)> EventKinds = new()
     {
@@ -546,6 +573,15 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
         ["devtools-key"] = (IncidentSeverity.Attention, "Restricted shortcut blocked"),
         ["noise"] = (IncidentSeverity.Attention, "Noise or speech detected"),
         ["mic-unavailable"] = (IncidentSeverity.Attention, "Microphone unavailable"),
+        // on-device proctoring (camera and microphone checks run on the student's computer)
+        ["proctor-voice"] = (IncidentSeverity.Critical, "Voice heard"),
+        ["proctor-person"] = (IncidentSeverity.Critical, "Another person in view"),
+        ["proctor-face-changed"] = (IncidentSeverity.Critical, "Different person at the computer"),
+        ["proctor-phone"] = (IncidentSeverity.Critical, "Mobile phone seen"),
+        ["proctor-gaze"] = (IncidentSeverity.Critical, "Unusual eye movement"),
+        ["proctor-noface"] = (IncidentSeverity.Attention, "Face not visible"),
+        ["proctor-reference"] = (IncidentSeverity.Information, "Start photo taken"),
+        ["camera-unavailable"] = (IncidentSeverity.Attention, "Camera unavailable"),
     };
 
     public async Task<HeartbeatResult?> HeartbeatAsync(Guid candidateId, Guid attemptId, IReadOnlyList<ClientEvent> events, long sinceMs)
@@ -565,11 +601,12 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
                 AddEvent(db, exam.Id, attempt.Id, candidateId, kind.Severity, kind.Label,
                     string.IsNullOrWhiteSpace(e.Detail) ? kind.Label + "." : e.Detail![..Math.Min(e.Detail.Length, 300)], at,
                     kind.Severity == IncidentSeverity.Information ? "Resolved" : "Open");
+                NoteEvidence(db, e, exam.Id, attempt.Id, candidateId, attempt.DeviceId, at);
             }
             var messages = await db.Messages.Where(m => m.ExamId == exam.Id && m.AtMs > sinceMs &&
                     (m.CandidateId == candidateId || (m.CandidateId == null && m.AtMs >= attempt.StartedMs)))
                 .OrderBy(m => m.AtMs).Select(m => new MessageView(m.Id, m.Body, m.Author, m.AtMs)).ToListAsync();
-            return new HeartbeatResult(now, DeadlineMs(exam, extra), StatusName(attempt.Status), messages);
+            return new HeartbeatResult(now, DeadlineMs(exam, extra), StatusName(attempt.Status), messages, await EvidenceRequestsAsync(db, candidateId, null));
         });
     }
 
@@ -678,6 +715,8 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
             if (assignment is null || !await IsAssignedWorkstationAsync(db, assignment, device))
                 return "LOCKED: Use the approved computer assigned to your seat.";
         }
+        if (exam.RequireAttendance && (await db.Attendance.FindAsync(a.ExamId, candidateId))?.Access == AccessBlocked)
+            return "BLOCKED: " + BlockedMessage;
         return Gate(db, exam, a, sessionId, NowMs);
     });
 
@@ -903,15 +942,15 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
         return 0;
     });
 
-    public Task<bool> ReopenAsync(Guid attemptId, string by) => Write(async db =>
+    public Task<bool> ReopenAsync(Guid attemptId, string by, bool withoutRequest = false) => Write(async db =>
     {
         var a = await db.Attempts.FindAsync(attemptId);
         if (a?.Status is not ((int)AttemptStatus.Submitted or (int)AttemptStatus.AutoSubmitted) || a.ResultsReleased) return false;
         var request = await db.Events.FirstOrDefaultAsync(e => e.AttemptId == attemptId && e.Type == ReopenRequest && e.Status == "Open");
         var exam = await db.Exams.FindAsync(a.ExamId);
         var assignment = await db.Assignments.FindAsync(a.ExamId, a.CandidateId);
-        if (request is null || exam is null || assignment is null || !IsActive(exam, assignment.ExtraMinutes, NowMs)) return false;
-        request.Status = "Resolved";
+        if ((request is null && !withoutRequest) || exam is null || assignment is null || !IsActive(exam, assignment.ExtraMinutes, NowMs)) return false;
+        if (request is not null) request.Status = "Resolved";
         a.Status = (int)AttemptStatus.InProgress;
         a.SubmittedMs = null;
         a.ReceiptCode = null;
@@ -1025,6 +1064,16 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
             .OrderBy(x => x.Number).ToList();
     });
 
+    /// The examiner finished marking one student and submits the marks: the student sees the result straight away.
+    public Task<string?> ReleaseAttemptAsync(Guid attemptId) => Write<string?>(async db =>
+    {
+        var a = await db.Attempts.FindAsync(attemptId);
+        if (a is null || a.Status is not ((int)AttemptStatus.Submitted or (int)AttemptStatus.AutoSubmitted)) return "Only submitted tests can be released.";
+        if (!a.FullyMarked) return "Mark every written question first.";
+        a.ResultsReleased = true;
+        return null;
+    });
+
     public Task<int> ReleaseResultsAsync(Guid examId) => Write(async db =>
     {
         var ready = await db.Attempts.Where(a => a.ExamId == examId && a.FullyMarked && !a.ResultsReleased &&
@@ -1094,7 +1143,7 @@ public sealed partial class ExamRepository(IDbContextFactory<ExamDbContext> fact
         return Write(async db =>
         {
             var row = await db.Exams.FirstOrDefaultAsync(e => e.Id == exam.Id, cancellationToken);
-            if (row is null) { row = new ExamRow { Id = exam.Id }; db.Exams.Add(row); }
+            if (row is null) { row = new ExamRow { Id = exam.Id, RequireAttendance = true }; db.Exams.Add(row); }
             row.Code = exam.Code; row.AccessCode ??= NewAccessCode(); row.Title = exam.Title; row.Subject = exam.Subject; row.Status = (int)exam.Status;
             row.StartsAtMs = Ms(exam.StartsAt); row.DurationMinutes = (int)exam.Duration.TotalMinutes; row.TotalMarks = exam.TotalMarks;
             row.OwnerId = exam.OwnerId; row.HallId = exam.HallId; row.Instructions = exam.Instructions;

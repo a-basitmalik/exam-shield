@@ -1,0 +1,185 @@
+@page "/admin/groups"
+@page "/invigilator/groups"
+@using ExamShield.Web.Backend
+@inject ExamRepository Repo
+@inject DemoStore Store
+@inject NavigationManager Nav
+
+<PageHeader Section="@(IsAdmin ? "Administration" : "Invigilation")" Title="@(IsAdmin ? "Student groups" : "My groups")"
+            Description="@(IsAdmin ? "Put students into groups (a class) and assign invigilators to each group. Each group is monitored as a class in a grid." : "The groups an administrator assigned to you. Open one to monitor its students as a class.")">
+    <Actions>
+        @if (IsAdmin)
+        {
+            <GlassButton OnClick="() => { SplitOpen = true; SplitError = null; }">Split a test into groups</GlassButton>
+            <GlassButton Variant="primary" OnClick="() => Edit(null)">New group</GlassButton>
+        }
+    </Actions>
+</PageHeader>
+
+@if (Items.Count == 0)
+{
+    <GlassCard><div class="empty-state"><h3>No groups yet</h3><p>@(IsAdmin ? "Create a group, add students and assign an invigilator." : "An administrator has not assigned a group to you yet.")</p></div></GlassCard>
+}
+else
+{
+    <div class="group-list">
+        @foreach (var g in Items)
+        {
+            <GlassCard Title="@g.Name" Eyebrow="@($"{g.Members} student{(g.Members == 1 ? "" : "s")}")">
+                @if (g.ExamLabel is not null) { <p class="group-invs">Test: <b>@g.ExamLabel</b></p> }
+                <p class="group-invs">Invigilators: @(g.Invigilators.Count == 0 ? "none assigned" : string.Join(", ", g.Invigilators))</p>
+                <div class="inline-actions">
+                    <a class="glass-button glass-button-primary" href="@($"{Base}/groups/{g.Id}")">Open class grid</a>
+                    @if (IsAdmin)
+                    {
+                        <GlassButton OnClick="() => Edit(g)">Edit</GlassButton>
+                        <GlassButton Variant="danger" OnClick="() => ConfirmDelete = g">Delete</GlassButton>
+                    }
+                </div>
+            </GlassCard>
+        }
+    </div>
+}
+
+<GlassModal Open="Editing" Title="@(EditId is null ? "New group" : "Edit group")" Icon="+" Tone="neutral" CloseOnBackdrop="false" OnClose="() => Editing = false">
+    <ChildContent>
+        <div class="field-group"><label for="group-name">Group name</label><input id="group-name" maxlength="80" @bind="Name" placeholder="e.g. BSCS Morning A" /></div>
+        <div class="field-group"><label for="group-exam">Test (optional)</label>
+            <select id="group-exam" value="@(GroupExam?.ToString() ?? "")" @onchange="PickExam">
+                <option value="">Any test — a standing class</option>
+                @foreach (var e in ExamList) { <option value="@e.Id">@e.Code · @e.Title · @e.Subject</option> }
+            </select>
+            <small>Choose a test to split its students into groups; only students sitting it are listed, and each student can be in one of its groups.</small></div>
+        <div class="field-group">
+            <label>Students (@Members.Count selected)</label>
+            <div class="search-field"><span>⌕</span><input placeholder="Search number, name or subject" @bind="Search" @bind:event="oninput" /></div>
+            <div class="inline-actions" style="margin:6px 0">
+                <button type="button" class="link-button" @onclick="SelectShown">Select all shown</button>
+                <button type="button" class="link-button" @onclick="ClearShown">Clear shown</button>
+            </div>
+            <div class="check-list">
+                @foreach (var s in Shown)
+                {
+                    <label class="ops-checkbox"><input type="checkbox" checked="@Members.Contains(s.Id)" @onchange="e => Toggle(Members, s.Id, (bool)e.Value!)" />
+                        <span><b>@s.Number</b> · @s.Name @(s.Subjects.Length > 0 ? $"· {s.Subjects.Replace(";", ", ")}" : "")</span></label>
+                }
+                @if (!Shown.Any()) { <p class="ops-empty">No students match.</p> }
+            </div>
+        </div>
+        <div class="field-group">
+            <label>Invigilators</label>
+            <div class="check-list short">
+                @foreach (var s in Invigilators)
+                {
+                    <label class="ops-checkbox"><input type="checkbox" checked="@Invs.Contains(s.Id)" @onchange="e => Toggle(Invs, s.Id, (bool)e.Value!)" /><span>@s.DisplayName · @s.Email</span></label>
+                }
+                @if (Invigilators.Count == 0) { <p class="ops-empty">No invigilator accounts. Create one under Accounts.</p> }
+            </div>
+        </div>
+        @if (Error is not null) { <p role="alert" class="form-error">@Error</p> }
+    </ChildContent>
+    <Actions><GlassButton OnClick="() => Editing = false">Cancel</GlassButton><GlassButton Variant="primary" OnClick="Save">Save group</GlassButton></Actions>
+</GlassModal>
+
+<GlassModal Open="SplitOpen" Title="Split a test into groups" Icon="+" Tone="neutral" OnClose="() => SplitOpen = false">
+    <ChildContent>
+        <p>Students sitting the test who are not yet in one of its groups are divided equally, in candidate-number order. Assign invigilators to each group afterwards with Edit.</p>
+        <div class="field-group"><label for="split-exam">Test</label>
+            <select id="split-exam" @bind="SplitExam"><option value="">Choose a test</option>
+                @foreach (var e in ExamList) { <option value="@e.Id">@e.Code · @e.Title · @e.Subject</option> }</select></div>
+        <div class="field-group"><label for="split-n">Number of groups</label><input id="split-n" type="number" min="1" max="50" @bind="SplitCount" /></div>
+        @if (SplitError is not null) { <p role="alert" class="form-error">@SplitError</p> }
+    </ChildContent>
+    <Actions><GlassButton OnClick="() => SplitOpen = false">Cancel</GlassButton><GlassButton Variant="primary" OnClick="Split">Create groups</GlassButton></Actions>
+</GlassModal>
+
+<GlassModal Open="@(ConfirmDelete is not null)" Title="Delete this group?" OnClose="() => ConfirmDelete = null">
+    <ChildContent><p>The group <b>@ConfirmDelete?.Name</b> is removed. Its students and their tests are not changed.</p></ChildContent>
+    <Actions><GlassButton OnClick="() => ConfirmDelete = null">Cancel</GlassButton><GlassButton Variant="danger" OnClick="Delete">Delete group</GlassButton></Actions>
+</GlassModal>
+<ToastHost Title="@ToastTitle" Message="@Toast" OnDismiss="() => Toast = null" />
+
+@code {
+    private bool IsAdmin => Nav.Uri.Contains("/admin/", StringComparison.OrdinalIgnoreCase);
+    private string Base => IsAdmin ? "/admin" : "/invigilator";
+    private List<ExamRepository.GroupSummary> Items = [];
+    private List<CandidateRow> Students = [];
+    private List<User> Invigilators = [];
+    private bool Editing;
+    private Guid? EditId;
+    private string Name = "", Search = "";
+    private HashSet<Guid> Members = [], Invs = [];
+    private string? Error, Toast;
+    private string ToastTitle = "";
+    private ExamRepository.GroupSummary? ConfirmDelete;
+    private string Who => Store.CurrentUser?.DisplayName ?? "Administrator";
+
+    private List<Exam> ExamList = [];
+    private Guid? GroupExam;
+    private HashSet<Guid>? ExamStudents;
+    private bool SplitOpen;
+    private string SplitExam = "";
+    private int SplitCount = 2;
+    private string? SplitError;
+
+    private IEnumerable<CandidateRow> Shown => Students.Where(s => (ExamStudents is null || ExamStudents.Contains(s.Id)) && (string.IsNullOrWhiteSpace(Search) ||
+        s.Number.Contains(Search, StringComparison.OrdinalIgnoreCase) || s.Name.Contains(Search, StringComparison.OrdinalIgnoreCase) ||
+        s.Subjects.Contains(Search, StringComparison.OrdinalIgnoreCase)));
+
+    protected override async Task OnInitializedAsync() => await Load();
+
+    private async Task Load()
+    {
+        Items = await Repo.GetGroupsAsync(IsAdmin ? null : Store.CurrentUser?.Id);
+        if (IsAdmin)
+        {
+            Students = (await Repo.GetCandidatesAsync()).Where(c => c.Active).OrderBy(c => c.Number).ToList();
+            ExamList = (await Repo.GetExamsAsync()).Where(e => e.Status is not (ExamStatus.Draft or ExamStatus.Cancelled)).OrderByDescending(e => e.StartsAt).ToList();
+            var staff = await Repo.GetUsersAsync();
+            var alsoInv = new HashSet<Guid>();
+            foreach (var u in staff.Where(u => u.Role == Role.Examiner)) if (await Repo.IsInvigilatorAsync(u.Id)) alsoInv.Add(u.Id);
+            Invigilators = staff.Where(u => u.IsActive && (u.Role == Role.Invigilator || alsoInv.Contains(u.Id))).OrderBy(u => u.DisplayName).ToList();
+        }
+    }
+
+    private async Task Edit(ExamRepository.GroupSummary? g)
+    {
+        EditId = g?.Id; Name = g?.Name ?? ""; Search = ""; Error = null;
+        Members = g?.MemberIds.ToHashSet() ?? []; Invs = g?.InvigilatorIds.ToHashSet() ?? [];
+        GroupExam = g?.ExamId; ExamStudents = null;
+        if (GroupExam is Guid e) ExamStudents = (await Repo.GetMonitorAsync(e)).Select(r => r.CandidateId).ToHashSet();
+        Editing = true;
+    }
+    private async Task PickExam(ChangeEventArgs e)
+    {
+        GroupExam = Guid.TryParse(e.Value?.ToString(), out var id) ? id : null;
+        ExamStudents = GroupExam is Guid g ? (await Repo.GetMonitorAsync(g)).Select(r => r.CandidateId).ToHashSet() : null;
+        if (ExamStudents is not null) Members.IntersectWith(ExamStudents);
+    }
+    private async Task Split()
+    {
+        if (!Guid.TryParse(SplitExam, out var exam)) { SplitError = "Choose a test."; return; }
+        try { var n = await Repo.SplitExamIntoGroupsAsync(exam, SplitCount, Who); SplitOpen = false; await Load(); ToastTitle = "Groups created"; Toast = $"{n} group(s) created. Use Edit on each to assign its invigilators."; }
+        catch (ArgumentException ex) { SplitError = ex.Message; }
+    }
+    private static void Toggle(HashSet<Guid> set, Guid id, bool on) { if (on) set.Add(id); else set.Remove(id); }
+    private void SelectShown() { foreach (var s in Shown) Members.Add(s.Id); }
+    private void ClearShown() { foreach (var s in Shown) Members.Remove(s.Id); }
+
+    private async Task Save()
+    {
+        try { await Repo.SaveGroupAsync(EditId, Name, Members, Invs, Who, GroupExam); }
+        catch (ArgumentException ex) { Error = ex.Message; return; }
+        Editing = false;
+        await Load();
+        ToastTitle = "Group saved"; Toast = $"{Name.Trim()}: {Members.Count} students, {Invs.Count} invigilators.";
+    }
+
+    private async Task Delete()
+    {
+        var g = ConfirmDelete!; ConfirmDelete = null;
+        await Repo.DeleteGroupAsync(g.Id, Who);
+        await Load();
+        ToastTitle = "Group deleted"; Toast = g.Name;
+    }
+}
